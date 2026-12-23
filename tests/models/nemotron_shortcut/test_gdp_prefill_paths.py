@@ -171,8 +171,9 @@ def test_spec_conv_matches_causal_conv1d_update(batch, width, case):
     if case == "null_slots":
         slots[::3] = NULL_BLOCK_ID
     elif case == "out_of_range_slots":
-        slots[::3] = -1
-        slots[1::3] = lines
+        # One row per slot: rows sharing a live slot race in either kernel.
+        slots[0] = -1
+        slots[1:2] = lines
     # The verify passes the first column of the [batch, width] slot table.
     table = torch.zeros(batch, width, dtype=torch.int32, device=device)
     table[:, 0] = slots
