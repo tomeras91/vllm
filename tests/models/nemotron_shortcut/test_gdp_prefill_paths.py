@@ -4,15 +4,20 @@
 they replace: the one-launch front end against the conv, split-norm and gates
 kernels; the split-norm against the copies and l2norm launches; PDL launches
 against plain ones; the split prefill's gather and scatter against
-index_select / index_copy_; and the mixed-step fork against the serial order."""
+index_select / index_copy_; the mixed-step fork against the serial order; and
+the MTP verify's conv update against causal_conv1d_update."""
 
 import pytest
 import torch
 
-from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
+from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
+    causal_conv1d_fn,
+    causal_conv1d_update,
+)
 from vllm.models.nemotron_shortcut.nvidia import (
     gdp_front,
     gdp_pdl,
+    gdp_spec_conv,
     gdp_splitgather,
     mixfork,
 )
@@ -21,6 +26,7 @@ from vllm.models.nemotron_shortcut.nvidia.gdp_splitnorm import split_heads_l2nor
 from vllm.models.nemotron_shortcut.nvidia.mixed_fast import gdp_gates
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
 
@@ -143,6 +149,66 @@ def test_front_matches_the_three_kernels(
         for rows in valid_rows:
             assert _bits_equal(actual[rows], want[rows]), name
     assert _bits_equal(conv_state, expected_state)
+
+
+@pytest.mark.parametrize("width", [2, 4, 6, 8])
+@pytest.mark.parametrize("batch", [1, 5, 32])
+@pytest.mark.parametrize(
+    "case", ["full", "ragged", "null_slots", "out_of_range_slots", "long_rows"]
+)
+def test_spec_conv_matches_causal_conv1d_update(batch, width, case):
+    """The verify's conv update writes the bits causal_conv1d_update writes to
+    the window rows and the conv state: any accepted count, ragged and empty
+    windows, null and out-of-range slots, state rows longer than the window."""
+    device = torch.device(current_platform.device_type)
+    torch.manual_seed(batch * 10 + width)
+    dim = CONV_DIM + 64  # a partial last channel tile
+    lines = 2 * batch + 1
+    row_len = width + 2 + (3 if case == "long_rows" else 0)
+    # Slots -1 and `lines` of the state pool[1:-1] stay inside the allocation.
+    pool = torch.randn(lines + 2, dim, row_len, device=device).to(torch.bfloat16)
+    slots = torch.randperm(lines - 1, device=device)[:batch].add_(1)
+    if case == "null_slots":
+        slots[::3] = NULL_BLOCK_ID
+    elif case == "out_of_range_slots":
+        slots[::3] = -1
+        slots[1::3] = lines
+    # The verify passes the first column of the [batch, width] slot table.
+    table = torch.zeros(batch, width, dtype=torch.int32, device=device)
+    table[:, 0] = slots
+    lens = torch.full((batch,), width)
+    if case == "ragged":
+        lens = torch.randint(0, width + 1, (batch,))
+    query_start_loc = torch.cat([lens.new_zeros(1), lens.cumsum(0)])
+    query_start_loc = query_start_loc.to(device=device, dtype=torch.int32)
+    num_accepted = torch.randint(1, width + 1, (batch,), dtype=torch.int32)
+    num_accepted = num_accepted.to(device)
+    weight = (torch.randn(dim, 4, device=device) * 0.5).to(torch.bfloat16)
+    # Window rows are slices of the wider projection rows.
+    buf = torch.randn(int(lens.sum()), dim + 136, device=device).to(torch.bfloat16)
+    expected_buf, expected_pool = buf.clone(), pool.clone()
+    causal_conv1d_update(
+        expected_buf[:, 64 : 64 + dim],
+        expected_pool[1:-1],
+        weight,
+        None,
+        "silu",
+        conv_state_indices=table[:, 0],
+        num_accepted_tokens=num_accepted,
+        query_start_loc=query_start_loc,
+        max_query_len=width,
+    )
+    assert gdp_spec_conv.spec_conv_update(
+        buf[:, 64 : 64 + dim],
+        pool[1:-1],
+        weight,
+        table[:, 0],
+        num_accepted,
+        query_start_loc,
+        width,
+    )
+    assert _bits_equal(buf, expected_buf)
+    assert _bits_equal(pool, expected_pool)
 
 
 @pytest.mark.parametrize("num_tokens", [1, 33, 300])

@@ -61,6 +61,7 @@ from vllm.models.nemotron_shortcut.nvidia import (
     gdp_prefill_fast,
     gdp_recur,
     gdp_series,
+    gdp_spec_conv,
     gdp_splitgather,
     mixfork,
     resid_quant,
@@ -1025,13 +1026,24 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         query_start_loc = attn_metadata.spec_query_start_loc
         assert spec_indices is not None and num_accepted is not None
         assert query_start_loc is not None
+        conv_state_indices = spec_indices[:, 0][:batch]
+        if gdp_spec_conv.spec_conv_update(
+            mixed_vkq,
+            conv_state,
+            conv_weights,
+            conv_state_indices,
+            num_accepted,
+            query_start_loc,
+            width,
+        ):
+            return mixed_vkq
         return causal_conv1d_update(
             mixed_vkq,
             conv_state,
             conv_weights,
             None,
             self.activation,
-            conv_state_indices=spec_indices[:, 0][:batch],
+            conv_state_indices=conv_state_indices,
             num_accepted_tokens=num_accepted,
             query_start_loc=query_start_loc,
             max_query_len=width,
