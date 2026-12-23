@@ -1,14 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The staged MoE overlaps the DP all-gather and reduce-scatter with the mixer
-and the shared experts, without changing the results."""
+and the shared experts, and in a GDP block's full CUDA graph the routed experts
+with the mixer, without changing the results."""
 
 from unittest.mock import patch
 
 import pytest
 import torch
 
-from vllm.config import CUDAGraphMode, get_current_vllm_config
+from vllm.config import (
+    CUDAGraphMode,
+    ModelConfig,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.prepare_finalize import naive_dp_ep
 from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
@@ -17,15 +23,19 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
 from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
     MoEPrepareAndFinalizeNoDPEPModular,
 )
+from vllm.model_executor.model_loader.utils import initialize_model
 from vllm.models.nemotron_shortcut.nvidia.moe import (
     NemotronShortcutMoE,
     NemotronShortcutMoERunner,
 )
+from vllm.models.nemotron_shortcut.nvidia.moe import runner as staged
+from vllm.models.nemotron_shortcut.nvidia.moe.experts import run_experts
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from ..utils import build as _build
 from ..utils import make_config as _config
+from ..utils import save_checkpoint_config
 
 pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA")
 
@@ -66,6 +76,19 @@ def group(dist_init, workspace_init, monkeypatch):
     monkeypatch.setattr(naive_dp_ep, "get_ep_group", lambda: group)
     with torch.inference_mode(), set_forward_context(None, get_current_vllm_config()):
         yield group
+
+
+@pytest.fixture
+def experts_streams(monkeypatch) -> list[int]:
+    """The streams the dispatched routed experts are launched on."""
+    streams: list[int] = []
+
+    def spy(*args, **kwargs):
+        streams.append(torch.cuda.current_stream().cuda_stream)
+        return run_experts(*args, **kwargs)
+
+    monkeypatch.setattr(staged, "run_experts", spy)
+    return streams
 
 
 def _moe(dtype: torch.dtype) -> NemotronShortcutMoE:
@@ -144,16 +167,26 @@ def test_overlap_matches_the_synchronous_transport(group, dtype, compiled):
     assert compute_stream not in group.streams
 
 
+@pytest.mark.parametrize("overlaps_mixer", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_full_graph_replays_the_overlap(group, dtype):
+def test_full_graph_replays_the_overlap(group, experts_streams, dtype, overlaps_mixer):
     """One capture of all stages: the experts and the finish join the side
-    stream inside it."""
+    stream inside it. The routed experts run on the compute stream after the
+    mixer, or with `overlaps_mixer` on the side stream right after the
+    dispatch, beside the mixer."""
     moe = _moe(dtype)
+    moe.experts.overlaps_mixer = overlaps_mixer
     routed, shared = _inputs(moe)
     _warm_up(moe, routed, shared)
+    group.streams.clear()
+    experts_streams.clear()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
+        compute_stream = torch.cuda.current_stream().cuda_stream
         output = _forward(moe, routed, shared)
+
+    side_stream = group.streams[0]
+    assert experts_streams == [side_stream if overlaps_mixer else compute_stream]
     routed.neg_()
     shared.mul_(-0.5)
 
@@ -164,12 +197,15 @@ def test_full_graph_replays_the_overlap(group, dtype):
     )
 
 
+@pytest.mark.parametrize("overlaps_mixer", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_graph_pieces_join_the_dispatch_before_they_end(group, dtype):
+def test_graph_pieces_join_the_dispatch_before_they_end(group, dtype, overlaps_mixer):
     """Piecewise capture splits the stages at the mixer's attention op, here
     between the two graphs: the first must join the dispatch it forked, or
-    its capture fails."""
+    its capture fails. So the experts stay in the second, even with
+    `overlaps_mixer`."""
     moe = _moe(dtype)
+    moe.experts.overlaps_mixer = overlaps_mixer
     routed, shared = _inputs(moe)
     _warm_up(moe, routed, shared)
     pool = torch.cuda.graph_pool_handle()
@@ -233,3 +269,25 @@ def test_split_finish_never_returns_its_input(group):
 
     memory = shared_output.untyped_storage().data_ptr()
     assert all(out.untyped_storage().data_ptr() != memory for out in outputs)
+
+
+@torch.inference_mode()
+def test_only_gdp_blocks_run_the_experts_beside_the_mixer(dist_init, tmp_path):
+    """The routed experts may overlap a GDP mixer, never an attention mixer."""
+    text = _config(layer_types=["shortcut_moe_gdp", "shortcut_moe_attn"])
+    save_checkpoint_config(tmp_path, text, image_token_id=127)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            str(tmp_path),
+            trust_remote_code=True,
+            dtype="bfloat16",
+            enforce_eager=True,
+            limit_mm_per_prompt={"image": 0, "video": 0},
+        )
+    )
+    with set_default_torch_dtype(torch.bfloat16):
+        model = _build(lambda: initialize_model(config))
+
+    gdp, attention = model.language_model.model.layers
+    assert gdp.moe.runner.overlaps_mixer
+    assert not attention.moe.runner.overlaps_mixer

@@ -11,7 +11,9 @@ With data parallelism on the all-gather/reduce-scatter transport, the stages
 also take that transport off the compute stream. A side stream runs the
 routing and the all-gather while the mixer runs, and the reduce-scatter while
 the caller's shared experts run; the experts stage and the finish wait for
-it. The collectives, kernels and results are those of the synchronous path.
+it. With `overlaps_mixer`, a full CUDA graph also runs the routed experts
+there, right after the all-gather, so they too overlap the mixer. The
+collectives, kernels and results are those of the synchronous path.
 """
 
 from collections.abc import Callable, Sequence
@@ -82,7 +84,7 @@ class _Routed:
 
 @dataclass
 class _Combined:
-    """Routed experts' output, kept from `run_staged_experts` to the finish."""
+    """Routed experts' output, kept from their launch to the finish."""
 
     output: torch.Tensor
     pre_transform_trunc_size: int | None
@@ -166,6 +168,8 @@ class NemotronShortcutMoERunner(MoERunner):
         slots = 2 if self.enable_dbo else 1
         self._routed: list[_Routed | None] = [None] * slots
         self._combined: list[_Combined | None] = [None] * slots
+        # Set by callers whose mixer may run beside the routed experts.
+        self.overlaps_mixer = False
 
     def _op_layer_name(self) -> _LayerNameType:
         # Always the real name: the shared "from_forward_context" counter
@@ -334,6 +338,12 @@ class NemotronShortcutMoERunner(MoERunner):
                     lambda: self._route(hidden_states, router_logits, dispatch=True),
                 )
             routed.dispatch_pending = True
+            if self.overlaps_mixer and _capturing_full_graph():
+                assert routed.tokens is not None
+                with self._sequence_parallel_context():
+                    self._combined[slot] = self._run_dispatched_experts(
+                        routed, routed.tokens, concurrent=True
+                    )
         else:
             routed = self._route(
                 hidden_states,
@@ -423,6 +433,11 @@ class NemotronShortcutMoERunner(MoERunner):
         if routed is None:
             raise RuntimeError(f"{self.layer_name}: begin_staged was not called")
         self._routed[slot] = None
+        if self._combined[slot] is not None:
+            # `begin_staged` launched them: wait only for the dispatch to have
+            # read the routing inputs, which may be freed after this op.
+            current_stream().wait_event(self._dispatch_done)
+            return torch.empty_like(dependency)
         with self._sequence_parallel_context():
             if routed.tokens is None:
                 combined = self._run_experts(routed)
@@ -446,15 +461,26 @@ class NemotronShortcutMoERunner(MoERunner):
         )
 
     def _run_dispatched_experts(
-        self, routed: _Routed, tokens: DispatchedTokens
+        self, routed: _Routed, tokens: DispatchedTokens, concurrent: bool = False
     ) -> _Combined:
-        if routed.dispatch_pending:
-            current_stream().wait_event(self._dispatch_done)
+        """Run the experts, then the combine on the side stream; with
+        `concurrent`, the experts too, right after the dispatch."""
         kernel = self._quant_method.moe_kernel
         assert kernel is not None
-        fused_output = run_experts(
-            kernel, self.routed_experts, tokens, self.routed_experts.activation
-        )
+
+        def experts() -> torch.Tensor:
+            return run_experts(
+                kernel, self.routed_experts, tokens, self.routed_experts.activation
+            )
+
+        if concurrent:
+            fused_output = _launch_on_side_stream(
+                tokens.hidden_states.device, self._combine_done, experts
+            )
+        else:
+            if routed.dispatch_pending:
+                current_stream().wait_event(self._dispatch_done)
+            fused_output = experts()
         output = fused_output.new_empty(tokens.output_shape)
         # The caller's shared experts overlap the reduce-scatter.
         _launch_on_side_stream(

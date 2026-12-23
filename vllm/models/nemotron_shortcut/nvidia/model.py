@@ -621,6 +621,10 @@ class ShortcutMoEGDPLayer(ShortcutMoELayer):
         self.mixer = NemotronShortcutGDPMixer(
             config, model_config, cache_config, quant_config, prefix=f"{prefix}.mixer"
         )
+        # Full CUDA graphs run the routed experts beside the GDP op. Attention
+        # mixers keep them after: FlashInfer's sparse attention can race with
+        # a memory-heavy stream beside it.
+        self.moe.runner.overlaps_mixer = True
 
     def mixer_projections(
         self, hidden_states: torch.Tensor
