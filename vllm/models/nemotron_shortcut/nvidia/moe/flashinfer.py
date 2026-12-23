@@ -134,9 +134,14 @@ def _check_aligned(moe_config: FusedMoEConfig) -> tuple[bool, str | None]:
 
 
 def _tokens_replicated(parallel: FusedMoEParallelConfig) -> bool:
-    # The kernels take every token and an expert interval, so tokens must be
-    # replicated across EP ranks: no dispatcher, or all-gather/reduce-scatter.
-    return not parallel.use_all2all_kernels or parallel.use_ag_rs_all2all_kernels
+    # The kernels take tokens with their global routes and an expert interval,
+    # and skip routes outside it (including the -1 the one-sided all-to-all
+    # writes for rows it delivers but did not route here).
+    return (
+        not parallel.use_all2all_kernels
+        or parallel.use_ag_rs_all2all_kernels
+        or parallel.use_fi_nvl_one_sided_kernels
+    )
 
 
 class NemotronShortcutFlashInferExperts(FlashInferExperts):
@@ -528,7 +533,8 @@ class NemotronShortcutCuteDslNvFp4Experts(FlashInferCuteDSLExperts):
             raise NotImplementedError("NVFP4 experts require BF16 activations")
         if not _tokens_replicated(parallel):
             raise NotImplementedError(
-                "NVFP4 experts with DP require the allgather_reducescatter backend"
+                "NVFP4 experts with DP require the allgather_reducescatter or "
+                "flashinfer_nvlink_one_sided backend"
             )
         if moe_config.num_experts % parallel.ep_size:
             raise NotImplementedError(

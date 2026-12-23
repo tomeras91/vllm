@@ -253,6 +253,39 @@ def test_nvfp4_expert_parallel_requires_even_partitions(
     assert experts.clamp == 4.0
 
 
+@pytest.mark.parametrize(
+    "backend,accepted",
+    [
+        ("allgather_reducescatter", True),
+        ("flashinfer_nvlink_one_sided", True),
+        ("deepep_high_throughput", False),
+    ],
+)
+def test_nvfp4_experts_take_tokens_with_global_routes(monkeypatch, backend, accepted):
+    """The NVFP4 experts compute each received token's routes into the local
+    expert interval, so they accept the dispatchers that deliver tokens with
+    their global routes and refuse the others."""
+    monkeypatch.setattr(moe_flashinfer, "has_cute_dsl_options", lambda *_: True)
+    parallel = replace(
+        FusedMoEParallelConfig.make_no_parallel(),
+        use_ep=True,
+        ep_size=2,
+        ep_rank=1,
+        dp_size=2,
+        dp_rank=1,
+        all2all_backend=backend,
+    )
+    config = _moe_config(
+        experts_per_token=2, num_local_experts=32, moe_parallel_config=parallel
+    )
+    quant = FusedMoEQuantConfig.make(quant_dtype="nvfp4")
+    if accepted:
+        moe_flashinfer.NemotronShortcutCuteDslNvFp4Experts(config, quant)
+        return
+    with pytest.raises(NotImplementedError, match="flashinfer_nvlink_one_sided"):
+        moe_flashinfer.NemotronShortcutCuteDslNvFp4Experts(config, quant)
+
+
 def test_experts_claim_only_the_non_gated_relu2():
     for cls in (
         moe_experts.NemotronShortcutTritonExperts,
