@@ -274,7 +274,10 @@ def test_split_finish_never_returns_its_input(group):
 @torch.inference_mode()
 def test_only_gdp_blocks_run_the_experts_beside_the_mixer(dist_init, tmp_path):
     """The routed experts may overlap a GDP mixer, never an attention mixer."""
-    text = _config(layer_types=["shortcut_moe_gdp", "shortcut_moe_attn"])
+    text = _config(
+        layer_types=["shortcut_moe_gdp", "shortcut_moe_attn"],
+        tie_word_embeddings=False,
+    )
     save_checkpoint_config(tmp_path, text, image_token_id=127)
     config = VllmConfig(
         model_config=ModelConfig(
