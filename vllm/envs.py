@@ -372,6 +372,7 @@ if TYPE_CHECKING:
     VLLM_REQUEST_BODY_LOG_LEVEL: str = "DEBUG"
     VLLM_TEST_FORCE_LOAD_FORMAT: str = "dummy"
     VLLM_MOE_ROUTING_SIMULATION_STRATEGY: str = ""
+    VLLM_MOE_ROUTING_SIMULATION_SKIP_MASKED: bool = False
     VLLM_PROCESS_NAME_PREFIX: str = "VLLM"
     VLLM_USE_SIMPLE_KV_OFFLOAD: bool = False
     VLLM_USE_SPINLOOP_EXT: bool = False
@@ -2105,6 +2106,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MOE_ROUTING_SIMULATION_STRATEGY": lambda: os.environ.get(
         "VLLM_MOE_ROUTING_SIMULATION_STRATEGY", ""
     ).lower(),
+    # With a routing simulation strategy set, route the rows that real routers
+    # route to no expert (CUDA graph and DP padding, and rows a model marks as
+    # never read) to no expert in the simulation too. Real rows' routing is
+    # unchanged.
+    "VLLM_MOE_ROUTING_SIMULATION_SKIP_MASKED": lambda: bool(
+        int(os.getenv("VLLM_MOE_ROUTING_SIMULATION_SKIP_MASKED", "0"))
+    ),
     # Regex timeout for use by the vLLM tool parsing plugins.
     "VLLM_TOOL_PARSE_REGEX_TIMEOUT_SECONDS": lambda: int(
         os.getenv("VLLM_TOOL_PARSE_REGEX_TIMEOUT_SECONDS", "1")

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -9,7 +10,10 @@ import vllm.envs as envs
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
-from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    BaseRouter,
+    get_moe_padding_mask,
+)
 
 logger = init_logger(__name__)
 
@@ -353,6 +357,16 @@ class RoutingSimulatorRouter(BaseRouter):
             "Model outputs will not be valid.",
             strategy_name,
         )
+        # Real routers send CUDA graph and DP padding rows to no expert (id -1,
+        # weight 0; VLLM_MOE_SKIP_PADDING). With VLLM_MOE_ROUTING_SIMULATION_
+        # SKIP_MASKED the simulation does the same, so padding does not load
+        # random experts. Modular kernels only: a monolithic kernel routes the
+        # simulated logits itself.
+        self.skip_masked = envs.VLLM_MOE_ROUTING_SIMULATION_SKIP_MASKED
+        # A model whose router masks more rows than padding (for example draft
+        # rows it never reads) sets this to its own mask: rows -> bool [rows]
+        # or None. Unset, the runner's padding mask is used.
+        self.row_mask_fn: Callable[[int], torch.Tensor | None] | None = None
 
     @property
     def routing_method_type(self) -> RoutingMethodType:
@@ -365,6 +379,10 @@ class RoutingSimulatorRouter(BaseRouter):
     @property
     def supports_monolithic_kernels(self) -> bool:
         return self._strategy.supports_monolithic_logits
+
+    @property
+    def masks_padding(self) -> bool:
+        return self.skip_masked
 
     def prepare_monolithic_logits(self, router_logits: torch.Tensor) -> torch.Tensor:
         return self._strategy.generate_monolithic_logits(router_logits)
@@ -397,4 +415,18 @@ class RoutingSimulatorRouter(BaseRouter):
             top_k=self.top_k,
             indices_type=indices_type,
         )
+        if self.skip_masked:
+            # The draws above cover every row, so masking afterwards leaves
+            # the real rows' simulated routing exactly as without the mask.
+            num_tokens = topk_ids.shape[0]
+            mask_fn = self.row_mask_fn or get_moe_padding_mask
+            mask = mask_fn(num_tokens)
+            if mask is not None:
+                logger.info_once(
+                    "Simulated MoE routing: masked rows (CUDA graph and DP "
+                    "padding, unread rows) are routed to no expert"
+                )
+                mask = mask.unsqueeze(1)
+                topk_weights = topk_weights.masked_fill(mask, 0.0)
+                topk_ids = topk_ids.masked_fill(mask, -1)
         return topk_weights, topk_ids
