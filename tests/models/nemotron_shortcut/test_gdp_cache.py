@@ -8,10 +8,16 @@ from tests.v1.core.test_prefix_caching import (
     make_kv_cache_manager,
     make_request,
 )
-from vllm.models.nemotron_shortcut.nvidia.gdp import GDPStateManager
+from vllm.config import VllmConfig
+from vllm.models.nemotron_shortcut.nvidia.gdp import (
+    GDPStateManager,
+    ShortcutAttentionManager,
+    prompt_lookback,
+)
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import init_none_hash
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.request import RequestStatus
 
 pytestmark = pytest.mark.cpu_test
@@ -23,38 +29,107 @@ def test_invalid_gdp_prompt_refresh_interval(interval):
         GDPStateManager.config(prompt_refresh_interval=interval)
 
 
+@pytest.mark.parametrize("tokens", [-1, True, 16.5, "16", None])
+def test_invalid_gdp_tail_lookback(tokens):
+    config = VllmConfig(additional_config={"gdp_tail_lookback_tokens": tokens})
+    with pytest.raises(ValueError, match="gdp_tail_lookback_tokens"):
+        prompt_lookback(config)
+
+
 @pytest.mark.parametrize(
     ("status", "steps", "length", "interval", "expected"),
     [
-        (RequestStatus.FINISHED_STOPPED, 4, 751, None, (704, 512)),
-        (RequestStatus.FINISHED_ABORTED, 4, 751, None, (0, 0)),
-        (RequestStatus.RUNNING, 15, 751, None, (0, 0)),
-        (RequestStatus.RUNNING, 16, 751, None, (704, 512)),
-        (RequestStatus.RUNNING, 8, 751, 8, (704, 512)),
-        (RequestStatus.RUNNING, 16, 751, 32, (0, 0)),
-        (RequestStatus.RUNNING, 32, 751, 32, (704, 512)),
-        (RequestStatus.FINISHED_STOPPED, 4, 1265, None, (1024, 1024)),
-        (RequestStatus.RUNNING, 16, 1265, None, (1024, 1024)),
+        (RequestStatus.FINISHED_STOPPED, 4, 751, None, (576, 576)),
+        (RequestStatus.FINISHED_ABORTED, 4, 751, None, None),
+        (RequestStatus.RUNNING, 15, 751, None, None),
+        (RequestStatus.RUNNING, 16, 751, None, (576, 576)),
+        (RequestStatus.RUNNING, 8, 751, 8, (576, 576)),
+        (RequestStatus.RUNNING, 16, 751, 32, None),
+        (RequestStatus.RUNNING, 32, 751, 32, (576, 576)),
+        (RequestStatus.FINISHED_STOPPED, 4, 1265, None, (1088, 1088)),
+        (RequestStatus.RUNNING, 16, 1265, None, (1088, 1088)),
     ],
 )
 def test_gdp_prompt_reuse_under_pressure(status, steps, length, interval, expected):
+    if expected is None:
+        # Before a refresh, eviction is up to the core policy.
+        expected = prompt_hits(MambaManager, status, steps, length)
+    assert prompt_hits(GDPStateManager, status, steps, length, interval) == expected
+
+
+@pytest.mark.parametrize(
+    "lookback,expected", [(0, (1472, 0)), (None, (1344, 1344)), (64, (1408, 1408))]
+)
+def test_gdp_tail_edit_after_page_fills(lookback, expected):
+    # Decode crosses 1536. A 96-token edit invalidates the state at 1472.
+    hits = prompt_hits(
+        GDPStateManager, RequestStatus.RUNNING, 32, 1519, lookback=lookback
+    )
+    assert hits == expected
+
+
+@pytest.mark.parametrize("prompt_len,output_len", [(1500, 0), (257, 260)])
+def test_gdp_resume_after_copy(prompt_len, output_len):
+    cache = prompt_cache(GDPStateManager)
+    first = make_request("first", [0] * 321, 64, sha256)
+    assert cache.allocate_slots(first, first.num_tokens)
+    first.num_computed_tokens = first.num_tokens
+    cache.free_blocks(cache.take_mamba_prefill_checkpoints()[1])
+    cache.free(first)
+    cache.new_step_starts()
+
+    active = make_request(
+        "active",
+        [0] * prompt_len,
+        64,
+        sha256,
+        sampling_params=SamplingParams(max_tokens=512),
+    )
+    if output_len:
+        active.append_output_token_ids([0] * output_len)
+        active.status = RequestStatus.PREEMPTED
+        active.num_preemptions = 1
+    blocks, hit, _ = cache.get_computed_blocks(active)
+    assert hit == 320
+    assert cache.allocate_slots(active, 512 - hit, hit, blocks)
+    active.num_computed_tokens = 512
+    cache.free_blocks(cache.take_kv_cache_block_copies()[1])
+    cache.new_step_starts()
+    cache.evict_blocks({blocks.get_block_ids()[0][0]})
+
+    reader = make_request("reader", [0] * 330, 64, sha256)
+    assert cache.get_computed_blocks(reader)[1] == hit
+    cache.free(active)
+
+
+def prompt_cache(manager, interval=None, lookback=None):
     init_none_hash(sha256)
     config = _make_hybrid_kv_cache_config(512, 96, ["full", "mamba"])
-    policy = GDPStateManager.config(
+    policy = manager.config(
         enable_prefix_caching=True,
         num_prefill_checkpoint_blocks=1,
         prefill_checkpoint_alignment=64,
     )
     if interval is not None:
         policy = policy.replace_params(prompt_refresh_interval=interval)
+    if lookback is not None:
+        policy = policy.replace_params(tail_lookback_tokens=lookback)
+    if manager is GDPStateManager and policy.params.tail_lookback_tokens:
+        config.kv_cache_groups[0].manager_config = ShortcutAttentionManager.config(
+            tail_lookback_tokens=policy.params.tail_lookback_tokens
+        )
     config.kv_cache_groups[1].manager_config = policy
-    cache = make_kv_cache_manager(
+    return make_kv_cache_manager(
         config,
         max_model_len=4096,
         enable_caching=True,
         hash_block_size=64,
         retention_interval=0,
     )
+
+
+def prompt_hits(manager, status, steps, length, interval=None, lookback=None):
+    cache = prompt_cache(manager, interval, lookback)
     pool = cache.block_pool
 
     sampling = SamplingParams(max_tokens=steps)
@@ -88,6 +163,7 @@ def test_gdp_prompt_reuse_under_pressure(status, steps, length, interval, expect
         reader = make_request("reader", [0] * length + [1], 64, sha256)
         return cache.get_computed_blocks(reader)[1]
 
-    assert (hit(length), hit(length - 96)) == expected
+    hits = hit(length), hit(length - 96)
     cache.free_blocks(pressure)
     assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
+    return hits
