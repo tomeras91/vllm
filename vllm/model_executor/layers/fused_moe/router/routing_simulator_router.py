@@ -14,8 +14,40 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
     BaseRouter,
     get_moe_padding_mask,
 )
+from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
+
+
+@triton.jit
+def _simulated_ids_weights_kernel(
+    src_ids_ptr,
+    ids_ptr,
+    weights_ptr,
+    mask_ptr,
+    numel,
+    TOPK: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    UNIT_WEIGHTS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """ids = src_ids cast to the output dtype; weights = 1 (UNIT_WEIGHTS) or
+    as given; rows whose mask byte is set get id -1 and weight 0."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = offs < numel
+    ids = tl.load(src_ids_ptr + offs, mask=valid, other=0)
+    if UNIT_WEIGHTS:
+        weights = tl.full([BLOCK], 1.0, tl.float32)
+    else:
+        weights = tl.load(weights_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+    if HAS_MASK:
+        masked = tl.load(mask_ptr + offs // TOPK, mask=valid, other=0) != 0
+        ids = tl.where(masked, -1, ids)
+        weights = tl.where(masked, 0.0, weights)
+    tl.store(ids_ptr + offs, ids.to(ids_ptr.dtype.element_ty), mask=valid)
+    tl.store(
+        weights_ptr + offs, weights.to(weights_ptr.dtype.element_ty), mask=valid
+    )
 
 
 class RoutingStrategy(ABC):
@@ -409,24 +441,85 @@ class RoutingSimulatorRouter(BaseRouter):
         input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Use routing simulator to compute routing."""
-        topk_weights, topk_ids = self._strategy.route_tokens(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            top_k=self.top_k,
-            indices_type=indices_type,
-        )
-        if self.skip_masked:
-            # The draws above cover every row, so masking afterwards leaves
-            # the real rows' simulated routing exactly as without the mask.
-            num_tokens = topk_ids.shape[0]
-            mask_fn = self.row_mask_fn or get_moe_padding_mask
-            mask = mask_fn(num_tokens)
+        if not self.skip_masked:
+            topk_weights, topk_ids = self._strategy.route_tokens(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                top_k=self.top_k,
+                indices_type=indices_type,
+            )
+            return topk_weights, topk_ids
+        return self._compute_masked_routing(hidden_states, router_logits, indices_type)
+
+    def _compute_masked_routing(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        indices_type: torch.dtype | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The same draws as without the mask (so real rows' simulated routing
+        is bitwise unchanged), then masked rows get id -1 and weight 0. On CUDA
+        the cast, the unit weights and the mask are one kernel, which replaces
+        the unmasked path's dtype cast and weight fill, so the mask adds no
+        kernel to the step."""
+        num_tokens = hidden_states.shape[0]
+        mask_fn = self.row_mask_fn or get_moe_padding_mask
+        mask = mask_fn(num_tokens)
+        if mask is not None:
+            logger.info_once(
+                "Simulated MoE routing: masked rows (CUDA graph and DP "
+                "padding, unread rows) are routed to no expert"
+            )
+        strategy = self._strategy
+        device = hidden_states.device
+        if device.type != "cuda":
+            topk_weights, topk_ids = strategy.route_tokens(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                top_k=self.top_k,
+                indices_type=indices_type,
+            )
             if mask is not None:
-                logger.info_once(
-                    "Simulated MoE routing: masked rows (CUDA graph and DP "
-                    "padding, unread rows) are routed to no expert"
-                )
                 mask = mask.unsqueeze(1)
                 topk_weights = topk_weights.masked_fill(mask, 0.0)
                 topk_ids = topk_ids.masked_fill(mask, -1)
+            return topk_weights, topk_ids
+        unit_weights = (
+            isinstance(strategy, DistributionBasedRouting)
+            and strategy.distribution == "uniform"
+        )
+        if unit_weights:
+            # route_tokens' draws without its cast and all-ones weights.
+            src_ids = strategy._sample_expert_ids(
+                num_tokens, router_logits.shape[-1], self.top_k, device, torch.long
+            )
+            topk_weights = torch.empty(
+                (num_tokens, self.top_k), dtype=torch.float32, device=device
+            )
+        else:
+            topk_weights, src_ids = strategy.route_tokens(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                top_k=self.top_k,
+                indices_type=None,
+            )
+            topk_weights = topk_weights.contiguous()
+        src_ids = src_ids.contiguous()
+        topk_ids = torch.empty(
+            src_ids.shape, dtype=indices_type or src_ids.dtype, device=device
+        )
+        numel = topk_ids.numel()
+        if numel:
+            block = 1024
+            _simulated_ids_weights_kernel[(triton.cdiv(numel, block),)](
+                src_ids,
+                topk_ids,
+                topk_weights,
+                src_ids if mask is None else mask.view(torch.uint8),
+                numel,
+                TOPK=self.top_k,
+                HAS_MASK=mask is not None,
+                UNIT_WEIGHTS=unit_weights,
+                BLOCK=block,
+            )
         return topk_weights, topk_ids
