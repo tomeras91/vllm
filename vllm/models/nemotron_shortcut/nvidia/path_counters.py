@@ -29,7 +29,8 @@ _LOG_EVERY = 1 << 16
 def count(name: str, detail: object = None) -> None:
     if not ENABLED:
         return
-    capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    # is_initialized: never create a CUDA context (e.g. in the scheduler).
+    capturing = torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing()
     key = f"{name}.{'capture' if capturing else 'eager'}"
     n = STATS[key] = STATS.get(key, 0) + 1
     if capturing and detail is not None:
