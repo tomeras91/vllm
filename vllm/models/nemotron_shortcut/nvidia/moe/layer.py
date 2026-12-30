@@ -23,11 +23,15 @@ from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
 )
+from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
+    RoutingSimulatorRouter,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.model_executor.utils import refill_derived
+from vllm.models.nemotron_shortcut.nvidia import path_counters
 from vllm.models.nemotron_shortcut.nvidia.mlp import NemotronShortcutMLP
 from vllm.models.nemotron_shortcut.nvidia.moe.config import NemotronShortcutMoEConfig
 from vllm.models.nemotron_shortcut.nvidia.moe.experts import (
@@ -198,18 +202,15 @@ class NemotronShortcutMoE(nn.Module):
         )
         assert isinstance(runner, NemotronShortcutMoERunner)
         self.experts = runner
+        # A routing simulation replaces route_logit_space; give it the same row
+        # mask (it applies it only with VLLM_MOE_ROUTING_SIMULATION_SKIP_MASKED).
+        if isinstance(runner.router, RoutingSimulatorRouter):
+            runner.router.row_mask_fn = self._simulated_routing_row_mask
 
-    def route_logit_space(
-        self,
-        hidden_states: torch.Tensor,
-        gating_output: torch.Tensor,
-        topk: int,
-        renormalize: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Select `topk(logits + bias)`; weight by the unbiased sigmoid scores.
-        CUDA graph and DP padding rows get expert id -1 and weight 0, as the
-        other routers give them (`VLLM_MOE_SKIP_PADDING`)."""
-        num_tokens = gating_output.shape[0]
+    def routing_row_mask(self, num_tokens: int) -> torch.Tensor | None:
+        """Rows the router sends to no expert: CUDA graph and DP padding
+        (`VLLM_MOE_SKIP_PADDING`) and, in a DP draft prefill, the rows the
+        drafter never reads. None when no row is masked."""
         pad = get_moe_padding_mask(num_tokens)
         if (
             self.draft_prefill is not None
@@ -229,6 +230,29 @@ class NemotronShortcutMoE(nn.Module):
                 unread = rows.new_ones((num_tokens,), dtype=torch.bool)
                 unread.index_fill_(0, rows, False)
                 pad = unread if pad is None else pad | unread
+        return pad
+
+    def _simulated_routing_row_mask(self, num_tokens: int) -> torch.Tensor | None:
+        """`routing_row_mask` for the routing simulation, counted per path."""
+        mask = self.routing_row_mask(num_tokens)
+        path_counters.count(
+            "routing_sim_mask." + ("masked" if mask is not None else "none"),
+            num_tokens,
+        )
+        return mask
+
+    def route_logit_space(
+        self,
+        hidden_states: torch.Tensor,
+        gating_output: torch.Tensor,
+        topk: int,
+        renormalize: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Select `topk(logits + bias)`; weight by the unbiased sigmoid scores.
+        CUDA graph and DP padding rows get expert id -1 and weight 0, as the
+        other routers give them (`VLLM_MOE_SKIP_PADDING`)."""
+        num_tokens = gating_output.shape[0]
+        pad = self.routing_row_mask(num_tokens)
         if pad is not None:
             logger.info_once(
                 "Nemotron Shortcut MoE: CUDA graph and DP padding rows are routed "
