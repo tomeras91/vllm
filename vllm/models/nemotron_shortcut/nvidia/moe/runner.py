@@ -32,6 +32,7 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     _resolve_layer_name,
     get_layer_from_name,
 )
+from vllm.models.nemotron_shortcut.nvidia import path_counters
 from vllm.models.nemotron_shortcut.nvidia.moe.experts import (
     DispatchedTokens,
     combine_tokens,
@@ -473,8 +474,11 @@ class NemotronShortcutMoERunner(MoERunner):
         num_tokens, rows = x.shape[0], self._read_rows
         # Above half the rows, the gathers and the scatter cost more than they save.
         if rows is not None and 2 * rows.numel() <= num_tokens:
+            path_counters.count("mtp_routed_experts.read_rows", num_tokens)
             x, weights, ids = (t.index_select(0, rows) for t in (x, weights, ids))
         else:
+            if rows is not None:
+                path_counters.count("mtp_routed_experts.all_rows", num_tokens)
             rows = None
         output = self.routed_experts.forward_modular(
             x=x, topk_weights=weights, topk_ids=ids
