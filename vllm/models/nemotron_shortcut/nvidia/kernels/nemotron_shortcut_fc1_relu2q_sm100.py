@@ -107,6 +107,24 @@ from cutlass.pipeline import PipelineTmaUmma, PipelineUmmaAsync
 
 
 @dsl_user_op
+def _tcgen05_fence(*, before: bool, loc=None, ip=None) -> None:
+    """``tcgen05.fence::{before,after}_thread_sync``: orders this thread's
+    asynchronous tcgen05 operations across a thread synchronization (PTX ISA,
+    tcgen05 memory consistency model). Same as FlashInfer's tcgen05_fence."""
+    llvm.inline_asm(
+        None,
+        [],
+        f"tcgen05.fence::{'before' if before else 'after'}_thread_sync;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _l2_cache_policy(evict: str, *, loc=None, ip=None) -> cutlass.Int64:
     """Runtime `createpolicy` L2 eviction policy (fraction 1.0) for TMA loads.
 
@@ -1626,6 +1644,9 @@ class NemotronShortcutFc1Relu2QGemmKernel(_Sm100BlockScaledGemmCommon):
                 #
                 if is_leader_cta:
                     acc_pipeline.producer_acquire(acc_producer_state)
+                    # The epilogue released this stage after its tcgen05.ld:
+                    # order the next tcgen05.mma after the wait.
+                    _tcgen05_fence(before=False)
 
                 tCtSFB_mma = tCtSFB
                 tCsSFB_s2t_tile = tCsSFB_compact_s2t
@@ -1969,6 +1990,9 @@ class NemotronShortcutFc1Relu2QGemmKernel(_Sm100BlockScaledGemmCommon):
                 # Wait for accumulator buffer full
                 #
                 acc_pipeline.consumer_wait(acc_consumer_state)
+                # The MMA warp's tcgen05.commit published the accumulator:
+                # order this thread's tcgen05.ld after the wait.
+                _tcgen05_fence(before=False)
 
                 tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
                 bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
@@ -2001,6 +2025,7 @@ class NemotronShortcutFc1Relu2QGemmKernel(_Sm100BlockScaledGemmCommon):
                         if subtile_idx == self.iter_acc_early_release_in_epilogue:
                             # Fence for TMEM load
                             cute.arch.fence_view_async_tmem_load()
+                            _tcgen05_fence(before=True)
                             with cute.arch.elect_one():
                                 acc_pipeline.consumer_release(acc_consumer_state)
                             acc_consumer_state.advance()
@@ -2058,6 +2083,7 @@ class NemotronShortcutFc1Relu2QGemmKernel(_Sm100BlockScaledGemmCommon):
                 #
                 if cutlass.const_expr(not self.overlapping_accum):
                     cute.arch.fence_view_async_tmem_load()
+                    _tcgen05_fence(before=True)
                     with cute.arch.elect_one():
                         acc_pipeline.consumer_release(acc_consumer_state)
                     acc_consumer_state.advance()
@@ -2074,6 +2100,10 @@ class NemotronShortcutFc1Relu2QGemmKernel(_Sm100BlockScaledGemmCommon):
             if warp_idx == self.epilog_warp_id[0]:
                 cute.arch.relinquish_tmem_alloc_permit(is_two_cta=use_2cta_instrs)
             epilog_threads = 32 * len(self.epilog_warp_id)
+            # Every epilogue warp's last tcgen05.ld must be complete and ordered
+            # before the barrier that precedes the TMEM dealloc.
+            cute.arch.fence_view_async_tmem_load()
+            _tcgen05_fence(before=True)
             cute.arch.barrier(
                 barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads
             )
