@@ -1471,8 +1471,13 @@ def _tie_cut(
     lo = tl.load(window_row, volatile=True)
     hi = tl.load(window_row + 1, volatile=True)
     offs = tl.arange(0, BLOCK)
-    total = tl.zeros([BLOCK], tl.float64)
-    above = tl.zeros([BLOCK], tl.float64)
+    # Masses as compensated FP32 sums per lane (sum and rounding error, TwoSum), as
+    # exact as FP64 lanes for these lengths but without FP64 work per logit (slow on
+    # GPUs with few FP64 units).
+    total = tl.zeros([BLOCK], tl.float32)
+    total_err = tl.zeros([BLOCK], tl.float32)
+    above = tl.zeros([BLOCK], tl.float32)
+    above_err = tl.zeros([BLOCK], tl.float32)
     w_max = tl.full([BLOCK], -float("inf"), tl.float32)
     w_min = tl.full([BLOCK], float("inf"), tl.float32)
     count = tl.zeros([BLOCK], tl.int32)
@@ -1485,9 +1490,11 @@ def _tie_cut(
             other=-float("inf"),
         )
         b = _span_bin(x, top, floor, scale, BINS)
-        weight = tl.exp(x - row_max).to(tl.float64)
-        total += weight
-        above += tl.where(b < lo, weight, 0.0)
+        weight = tl.exp(x - row_max)
+        total, err = _two_sum(total, weight)
+        total_err += err
+        above, err = _two_sum(above, tl.where(b < lo, weight, 0.0))
+        above_err += err
         inside = (b >= lo) & (b <= hi)
         w_max = tl.maximum(w_max, tl.where(inside, x, -float("inf")))
         w_min = tl.minimum(w_min, tl.where(inside, x, float("inf")))
@@ -1498,7 +1505,9 @@ def _tie_cut(
     low = tl.min(w_min)
     left = tl.sum(count)  # window logits at or below t
     ties = left
-    need = p.to(tl.float64) * tl.sum(total) - tl.sum(above)
+    row_mass = tl.sum(total.to(tl.float64)) + tl.sum(total_err.to(tl.float64))
+    mass_above = tl.sum(above.to(tl.float64)) + tl.sum(above_err.to(tl.float64))
+    need = p.to(tl.float64) * row_mass - mass_above
     steps = left * 0
     walking = t > low
     while walking:
@@ -1533,6 +1542,15 @@ def _tie_cut(
             tl.store(row_ptr + idx, -float("inf"), mask=drop & (x > -float("inf")))
             seen += tl.sum(tie.to(tl.int32))
     return cut
+
+
+@triton.jit
+def _two_sum(s, x):
+    """s + x rounded, and its exact rounding error (Knuth's TwoSum: no FMA, so no
+    contraction can change it)."""
+    t = s + x
+    v = t - s
+    return t, (s - (t - v)) + (x - v)
 
 
 # Last resort (cut bins that still hold more than WINDOW logits after the last round,
