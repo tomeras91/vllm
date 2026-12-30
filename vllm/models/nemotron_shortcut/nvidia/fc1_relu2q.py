@@ -33,6 +33,7 @@ import time
 import torch
 
 from vllm.logger import init_logger
+from vllm.models.nemotron_shortcut.nvidia import path_counters
 
 logger = init_logger(__name__)
 
@@ -323,6 +324,9 @@ def fc1_relu2q(
     m, n, k = a.shape[0], w.shape[0], a.shape[1] * 2
     ok = m > 0 and alpha.numel() == 1 and gs.numel() == 1 and gs.dtype == torch.float32
     compiled = plan(m, n, k, a.device) if ok else None
+    path_counters.count(
+        "fc1_relu2q." + ("fused" if compiled is not None else "unfused"), (m, n, k)
+    )
     if compiled is None:
         from vllm.utils.flashinfer import flashinfer_scaled_fp4_mm
 

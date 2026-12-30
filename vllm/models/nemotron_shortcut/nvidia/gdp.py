@@ -67,6 +67,7 @@ from vllm.models.nemotron_shortcut.nvidia import (
     gdp_series,
     gdp_splitgather,
     mixfork,
+    path_counters,
     resid_quant,
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp_splitnorm import split_heads_l2norm
@@ -588,8 +589,32 @@ class GDPStateManager(MambaManager):
         if is_mamba_prefill_checkpoint_valid(
             query_start, query_end, position, unit, self.prefill_checkpoint_alignment
         ):
+            path_counters.count(
+                "gdp_ckpt." + ("tail" if position != exact else "exact")
+            )
             return position
+        path_counters.count("gdp_ckpt.exact")
         return exact
+
+    @override
+    def add_local_computed_blocks(
+        self,
+        request_id: str,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> None:
+        super().add_local_computed_blocks(
+            request_id,
+            new_computed_blocks,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+        )
+        if num_local_computed_tokens:
+            path_counters.count(
+                "gdp_hit."
+                + ("subpage" if num_local_computed_tokens % self.block_size else "page")
+            )
 
     @override
     def new_step_starts(self) -> None:

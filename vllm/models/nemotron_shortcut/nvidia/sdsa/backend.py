@@ -13,6 +13,7 @@ from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_world_size_and_rank
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.models.nemotron_shortcut.nvidia import path_counters
 from vllm.models.nemotron_shortcut.nvidia.mixed_fast import SparseDecodeLauncher
 from vllm.models.nemotron_shortcut.nvidia.sdsa.dcp import (
     DcpPrefillGather,
@@ -536,6 +537,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             "SDSA updates draft decode metadata in place only for decodes of "
             "equal lengths on the dense selector"
         )
+        path_counters.count("sdsa.draft_decode_update", metadata.num_decodes)
         super().update_draft_decode_metadata(metadata)
         assert metadata.dense_lens is not None
         metadata.dense_lens.copy_(metadata.common.seq_lens[: metadata.num_decodes])
