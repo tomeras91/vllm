@@ -6,10 +6,12 @@ values the per-forward sigmoids gave."""
 import pytest
 import torch
 
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.models.nemotron_shortcut.nvidia.model import (
     NemotronShortcutWideResidualConnection,
     NemotronShortcutWideResidualRead,
 )
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 from .utils import make_config
 
@@ -48,3 +50,26 @@ def test_read_uses_the_per_forward_factors():
     factors = torch.sigmoid(read.logit.float())
     expected = torch.matmul(factors, streams.unflatten(-1, (read.num_streams, -1)))
     assert torch.equal(read(streams), expected)
+
+
+@pytest.mark.parametrize(
+    "module_cls",
+    [NemotronShortcutWideResidualConnection, NemotronShortcutWideResidualRead],
+)
+@torch.inference_mode()
+def test_logits_keep_the_checkpoint_fp32(module_cls):
+    """The checkpoint stores the port logits in FP32. Under a BF16 default
+    dtype they still load exactly, and the factors use the exact values."""
+    config = make_config()
+    with set_default_torch_dtype(torch.bfloat16):
+        module = module_cls(config)
+    logits = list(module.parameters())
+    assert logits and all(p.dtype == torch.float32 for p in logits)
+    # 1 + 2^-12 rounds to 1 in BF16.
+    value = torch.full((config.wide_residual_num_streams,), 1.0 + 2**-12)
+    for p in logits:
+        default_weight_loader(p, value)
+        assert torch.equal(p, value)
+    module.process_weights_after_loading()
+    read = getattr(module, "read_factors", getattr(module, "factors", None))
+    assert torch.equal(read, torch.sigmoid(value))
