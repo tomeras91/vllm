@@ -22,6 +22,8 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
+from vllm.models.nemotron_shortcut.nvidia import glue_flags as _glue
+from vllm.models.nemotron_shortcut.nvidia import path_counters
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
     ShortcutAttention,
     attention_config,
@@ -186,6 +188,8 @@ def nemotron_shortcut_sdsa_indexer(
     hidden_states: torch.Tensor | None = None,
 ) -> None:
     layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    if layer.early_q_quant:
+        path_counters.count("sdsa_early_q_quant")
     if layer.skip_topk:
         if layer.sdsa_config.mtp_include_draft_tokens:
             attn_metadata = get_forward_context().attn_metadata
@@ -415,6 +419,13 @@ class SdsaAttention(nn.Module):
         self.indexer_cache = SdsaIndexerCache(
             sdsa_config, indexer_cache_name, cache_config
         )
+        # VLLM_NS_SDSA_EARLY_Q_QUANT: decided once, so the traced forward and
+        # the indexer op's path counter see the same decision.
+        self.early_q_quant = bool(
+            _glue.SDSA_EARLY_Q_QUANT
+            and self.core.query_quant is not None
+            and not self.core.impl.requires_unquantized_query
+        )
 
     def enable_mtp_index_sharing(self) -> None:
         """Keep logical selections separate from the prefill core's unions."""
@@ -440,6 +451,18 @@ class SdsaAttention(nn.Module):
     ) -> torch.Tensor:
         if query.shape[0] == 0:
             return torch.empty_like(query)
+        input_shape = query.shape
+        query = query.reshape(input_shape[0], -1)
+        output_dtype = None
+        core = self.core
+        if self.early_q_quant and query.dtype != E4M3:
+            # The core's own query quant (Attention.forward), moved ahead of the
+            # indexer op: that op splits the compiled graph, so the quant
+            # otherwise runs after the indexer's Top-K, beside the routed
+            # experts. The core skips quantizing an FP8 query. (Counted in the
+            # indexer op: this forward is traced.)
+            output_dtype = query.dtype
+            query, _ = core.query_quant(query, core._q_scale)
         torch.ops.vllm.nemotron_shortcut_sdsa_indexer(
             indexer_query,
             indexer_key,
@@ -449,8 +472,7 @@ class SdsaAttention(nn.Module):
             _encode_layer_name(self.layer_name),
             hidden_states,
         )
-        input_shape = query.shape
-        output = self.core(query.reshape(input_shape[0], -1), key, value)
+        output = self.core(query, key, value, output_dtype=output_dtype)
         return output.view(input_shape)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

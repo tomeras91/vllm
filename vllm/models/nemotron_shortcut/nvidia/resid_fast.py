@@ -38,6 +38,7 @@ what the Inductor kernels of the compiled baseline compute:
 batch size.
 """
 
+import functools
 import os
 from typing import Any, NamedTuple
 
@@ -52,6 +53,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils import tldevice as libdevice
 
+from . import glue_flags as _glue
+from . import path_counters as _counters
+
 # Inductor's autotuned R0_BLOCK of the kernels this path replaces (identical in
 # every cached compile checked): 1024 everywhere except
 # the GDP -> SDSA-shortcut boundary (reads with FP8 outputs), which uses 512.
@@ -62,6 +66,17 @@ R0_FP8 = 512
 # the Inductor kernels above, which assumes at least one full R0_DEFAULT chunk
 # per row: narrower rows are not supported.
 MIN_HIDDEN_SIZE = R0_DEFAULT
+
+
+@functools.cache
+def pdl_early() -> bool:
+    """VLLM_NS_PDL_EARLY: the Nemotron Shortcut kernels launched with PDL trigger
+    their dependents right after their own griddepcontrol.wait instead of late
+    in the kernel (scheduling only: every dependent still waits for the whole
+    grid before it reads what this one writes)."""
+    import vllm.envs as envs
+
+    return envs.VLLM_NS_PDL_EARLY
 
 
 def check_hidden_size(hidden_size: int) -> None:
@@ -543,6 +558,10 @@ if os.environ.get("TRITON_INTERPRET", "0") == "1":
         pass
 
     @triton.jit
+    def _gdc_launch():
+        pass
+
+    @triton.jit
     def _prefetch_l1(ptrs, m):
         pass
 
@@ -570,6 +589,21 @@ else:
             "griddepcontrol.launch_dependents; // dummy $0 $1",
             "=r,f",
             [v],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
+        )
+
+    @triton.jit
+    def _gdc_launch():
+        # launch_dependents in program order (a side-effecting asm, like
+        # _gdc_wait): placed right after _gdc_wait by the VLLM_NS_PDL_EARLY
+        # paths, so a dependent grid starts its prologue while this one runs;
+        # its own griddepcontrol.wait still waits for this grid's completion.
+        tl.inline_asm_elementwise(
+            "griddepcontrol.launch_dependents; // dummy $0",
+            "=r",
+            [],
             dtype=tl.int32,
             is_pure=False,
             pack=1,
@@ -725,6 +759,7 @@ def _nemotron_shortcut_resid_smallt_kernel(
     XBLOCK: tl.constexpr,
     R0_BLOCK: tl.constexpr,
     USE_PDL: tl.constexpr,
+    EARLY: tl.constexpr = False,
 ):
     S: tl.constexpr = 3 * H
     NCH: tl.constexpr = (H + R0_BLOCK - 1) // R0_BLOCK
@@ -803,6 +838,8 @@ def _nemotron_shortcut_resid_smallt_kernel(
 
     if USE_PDL:
         _gdc_wait()
+        if EARLY:
+            _gdc_launch()
         _prefetch_row(ptr_t, HAS_U1, HAS_U2, NCH)
 
     # ---- every activation load up front (one round trip).
@@ -860,7 +897,7 @@ def _nemotron_shortcut_resid_smallt_kernel(
         rstd_b = rstd_a
         if NREAD >= 2:
             rstd_b = _rstd(acc_b, HF, EPS_B)
-        if USE_PDL:
+        if USE_PDL and not EARLY:
             _gdc_launch_dependents_after(rstd_b)
         for c in tl.static_range(NCH):
             r0_index = c * R0_BLOCK + r0_base
@@ -1041,7 +1078,17 @@ def _launch(
 
     if impl in ("smallt", "smallt_pdl"):
         pdl = impl == "smallt_pdl"
-        extra = {"launch_pdl": True} if pdl else {}
+        extra: dict[str, bool | int] = {"launch_pdl": True} if pdl else {}
+        cap = _glue.resid_maxnreg(T, x.device)
+        if cap is not None:
+            # Opt-in (VLLM_NS_RESID_MAXNREG): same TTGIR, more CTAs per SM.
+            extra["maxnreg"] = cap
+            _counters.count("resid_smallt.maxnreg", (T, cap))
+        if pdl and pdl_early():
+            extra["EARLY"] = True
+            from . import path_counters
+
+            path_counters.count("pdl_early.resid_smallt", T)
         _nemotron_shortcut_resid_smallt_kernel[(T,)](
             x,
             p(u1),

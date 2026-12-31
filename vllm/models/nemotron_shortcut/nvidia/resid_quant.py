@@ -67,6 +67,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils import tldevice as libdevice
 
+from . import glue_flags as _glue
+from . import path_counters as _counters
+from . import path_counters
 from . import resid_fast as _rf
 
 logger = init_logger(__name__)
@@ -391,6 +394,7 @@ def _resid_q_row(
     R0_BLOCK: tl.constexpr,
     USE_PDL: tl.constexpr,
     KT: tl.constexpr,
+    EARLY: tl.constexpr,
 ):
     """resid_fast._nemotron_shortcut_resid_smallt_kernel's row, statement for statement, with
     the extra output modes (A_NVFP4 / A_BF16_FP8 / B_NVFP4) and a split U2.
@@ -477,6 +481,8 @@ def _resid_q_row(
 
     if USE_PDL:
         _rf._gdc_wait()
+        if EARLY:
+            _rf._gdc_launch()
         _prefetch_row_q(ptr_t, HAS_U1, HAS_U2, U2_SPLIT, NCH)
 
     ld_t = ()
@@ -538,7 +544,7 @@ def _resid_q_row(
         rstd_b = rstd_a
         if NREAD >= 2:
             rstd_b = _rf._rstd(acc_b, HF, EPS_B)
-        if USE_PDL:
+        if USE_PDL and not EARLY:
             _rf._gdc_launch_dependents_after(rstd_b)
         for c in tl.static_range(NCH):
             r0_index = c * R0_BLOCK + r0_base
@@ -620,6 +626,7 @@ def _nemotron_shortcut_resid_q_kernel(
     USE_PDL: tl.constexpr,
     KT: tl.constexpr,
     NKP2: tl.constexpr,
+    EARLY: tl.constexpr = False,
 ):
     # Programs [0, T): one row each (resid_fast's small-T kernel). Programs
     # [T, roundup(T, 128)) exist only with an NVFP4 output and zero the scale
@@ -631,12 +638,14 @@ def _nemotron_shortcut_resid_q_kernel(
             LA, NA, OA, OA8, QA, SFA, QSA,
             LB, NB, OB, OB1, OB2, SB0, SB1, SB2, QB, SFB, QSB,
             H, HF, EPS_A, EPS_B, FORGET, HAS_U1, HAS_U2, U2_SPLIT, STORE, NREAD,
-            A_MODE, B_MODE, B_PAT, XBLOCK, R0_BLOCK, USE_PDL, KT,
+            A_MODE, B_MODE, B_PAT, XBLOCK, R0_BLOCK, USE_PDL, KT, EARLY,
         )  # fmt: skip
     else:
         if USE_PDL:
             # The output buffers may be memory the previous kernel still reads.
             _rf._gdc_wait()
+            if EARLY:
+                _rf._gdc_launch()
         if A_MODE == 1:
             _zero_sf_row(SFA, row, KT, NKP2)
         if B_MODE == 3:
@@ -699,6 +708,9 @@ def resid_fused_q(
         assert H % 64 == 0, H
     pdl = T <= _rf.SMALLT_PDL_MAX
     extra: dict[str, bool | int] = {"launch_pdl": True} if pdl else {}
+    if pdl and _rf.pdl_early():
+        extra["EARLY"] = True
+        path_counters.count("pdl_early.resid_q", T)
     if u2 is not None and not pdl:
         # Same TTGIR, ptxas allocation capped: 2 CTAs per SM.
         extra["maxnreg"] = RESID_MAXNREG
@@ -710,6 +722,12 @@ def resid_fused_q(
         return t if t.numel() > 0 else x
 
     grid = _round128(T) if nvfp4 else T
+    cap = _glue.resid_maxnreg(grid, dev)
+    if cap is not None:
+        # Opt-in: a grid past two CTAs per SM takes a second wave; a lower cap
+        # (same TTGIR) fits more CTAs per SM.
+        extra["maxnreg"] = cap
+        _counters.count("resid_q.maxnreg", (T, grid, cap))
     kt = (H + 63) // 64
     _nemotron_shortcut_resid_q_kernel[(grid,)](
         x, p(u1), p(u2), p(u2b), out if store else x,
@@ -865,6 +883,7 @@ def _relu2_q2_kernel(
     BLOCK_G: tl.constexpr,
     KT: tl.constexpr,
     NKP2: tl.constexpr,
+    PDL: tl.constexpr = False,
 ):
     """Inductor's clamped relu2 of NemotronShortcutClampedActivation (clamp 16:
     x * 0.0625, libdevice tanh, * 16, NaN-propagating max with 0, square; fp32
@@ -876,6 +895,11 @@ def _relu2_q2_kernel(
     GPR: tl.constexpr = H // 16  # groups per row
     pid = tl.program_id(0)
     n_main = (T * GPR + BLOCK_G - 1) // BLOCK_G
+    if PDL:
+        # VLLM_NS_PDL_EARLY: launched with PDL; wait before any load or store,
+        # then let the next kernel launch.
+        _rf._gdc_wait()
+        _rf._gdc_launch()
     if pid < n_main:
         gs, rcp6, rgs = _q_params(GS)
         gi = pid * BLOCK_G + tl.arange(0, BLOCK_G)
@@ -926,9 +950,13 @@ def relu2_quant(x: torch.Tensor, gs: torch.Tensor) -> tuple[torch.Tensor, torch.
         capability = torch.cuda.get_device_capability(x.device)
         block_g = RELU2_SHORT_BLOCK_G.get(capability, block_g)
     n_main = triton.cdiv(T * (H // 16), block_g)
+    extra: dict[str, bool] = {}
+    if _rf.pdl_early():
+        extra = {"PDL": True, "launch_pdl": True}
+        path_counters.count("pdl_early.relu2_q2", T)
     _relu2_q2_kernel[(n_main + _round128(T) - T,)](
         x, gs, q, sf, T, x.stride(0), H=H, BLOCK_G=block_g, KT=kt,
-        NKP2=triton.next_power_of_2(kt * 4), num_warps=RELU2_Q2_WARPS,
+        NKP2=triton.next_power_of_2(kt * 4), num_warps=RELU2_Q2_WARPS, **extra,
     )  # fmt: skip
     return q, sf
 
@@ -978,6 +1006,7 @@ def _gnorm_q2_kernel(
     KT: tl.constexpr,
     NKP2: tl.constexpr,
     PDL: tl.constexpr,
+    EARLY: tl.constexpr = False,
 ):
     """RMSNormGated(norm_before_gate=False, group 64) of x * silu(z) as the
     Inductor kernel triton_per_fused__to_copy_add_mean_mul_pow_rsqrt_
@@ -999,6 +1028,8 @@ def _gnorm_q2_kernel(
     # The recurrence can signal before it writes the final token.
     if PDL:
         tl.extra.cuda.gdc_wait()
+        if EARLY:
+            _rf._gdc_launch()
     if pid < n_main:
         xoffset = pid * XBLOCK
         xindex = xoffset + tl.arange(0, XBLOCK)[:, None]
@@ -1087,10 +1118,14 @@ def gated_norm_quant(
         xblock = 16
         pdl = ng in (10, 40)
     n_main = triton.cdiv(T * ng, xblock)
+    extra: dict[str, bool] = {}
+    if pdl and _rf.pdl_early():
+        extra["EARLY"] = True
+        path_counters.count("pdl_early.gnorm_q2", T)
     _gnorm_q2_kernel[(n_main + _round128(T) - T,)](
         x, z, weight, gs, q, sf, T, NG=ng, EPS=float(eps), XBLOCK=xblock,
         KT=ng, NKP2=triton.next_power_of_2(ng * 4), num_warps=GNORM_Q2_WARPS,
-        num_stages=1, PDL=pdl, launch_pdl=pdl,
+        num_stages=1, PDL=pdl, launch_pdl=pdl, **extra,
     )  # fmt: skip
     return q, sf
 
@@ -1241,9 +1276,13 @@ class _SpecQ(NamedTuple):
 def prepare(model, vllm_config) -> None:
     """Per-layer fold eligibility, decided outside tracing (model init). The FP8
     routed read is consumed inside the MoE's begin op, so only without data
-    parallelism: with DP the all-gather transport routes on a side stream."""
+    parallelism (with DP the all-gather transport may route on a side stream)
+    unless VLLM_NS_FC1_FP8_DP=1."""
     dp = vllm_config.parallel_config.data_parallel_size
-    fc1_dp_ok = dp == 1
+    # Opt-in under DP: the NVFP4 experts' all-gather transport routes on the
+    # compute stream too (runner._begin_impl), which then takes the FP8 read;
+    # a runner that cannot falls back to the bf16 read.
+    fc1_dp_ok = dp == 1 or _glue.FC1_FP8_DP
     for layer in model.layers:
         layer._rq_in_nvfp4 = False  # the layer's input read feeds an NVFP4 GEMM
         layer._rq_fc1_fp8 = False  # its routed read also goes FP8 to the latent fc1

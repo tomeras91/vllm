@@ -1257,7 +1257,9 @@ def test_nvfp4_native_splits(heads: int, first: int, last: int, splits: int) -> 
 )
 @pytest.mark.parametrize("with_lengths", [False, True], ids=["minus_one", "lengths"])
 @torch.inference_mode()
-def test_nvfp4_native_decode_matches_fp8_path(heads, rows, with_lengths) -> None:
+def test_nvfp4_native_decode_matches_fp8_path(
+    heads, rows, with_lengths, monkeypatch
+) -> None:
     """Decode straight from the NVFP4 cache (nvfp4_native.decode) reads each
     selected key as FlashInfer's conversion writes it. Its outputs are about as
     close to an FP32 reference over the converted keys as trtllm-gen's over
@@ -1271,6 +1273,10 @@ def test_nvfp4_native_decode_matches_fp8_path(heads, rows, with_lengths) -> None
 
     from vllm.models.nemotron_shortcut.nvidia.sdsa import nvfp4_native
 
+    # The Triton kernels under test: the KF kernel (on by default) would take the
+    # calls without lengths or LSE, and it is not bit-identical to them
+    # (sdsa/test_kf_sdsa.py compares the two).
+    monkeypatch.setattr(nvfp4_native, "_KF", False)
     torch.manual_seed(rows)
     top_k, pages = 2048, 128
     cache = torch.zeros(

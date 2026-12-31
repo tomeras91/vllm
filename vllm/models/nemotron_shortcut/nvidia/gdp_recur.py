@@ -88,6 +88,12 @@ __device__ __forceinline__ float2 fmul2(float2 a, float2 b) {
 #endif
 }
 
+// PDL_EARLY (VLLM_NS_PDL_EARLY): launched with programmatic stream
+// serialization; wait for the previous grid first, then let the next launch.
+#ifndef PDL_EARLY
+#define PDL_EARLY 0
+#endif
+
 // The four-CTA bound spills state with NVRTC 13.2 and 13.5.
 #define LARGE_VERIFY (T_STEPS == 3 && ROWS_PER_CTA == 64 && RPL == 2 && LANES == 4)
 #if (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030) && LARGE_VERIFY && \
@@ -123,6 +129,10 @@ extern "C" __global__ void GDP_LAUNCH_BOUNDS nemotron_shortcut_gdp_recur(
   __shared__ float sAlpha[T_STEPS];
   __shared__ long long sSlot[T_STEPS];
 
+#if PDL_EARLY
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
   const int tid = threadIdx.x;
   const int n = blockIdx.x / heads;
   const int h = blockIdx.x - n * heads;
@@ -246,7 +256,7 @@ extern "C" __global__ void GDP_LAUNCH_BOUNDS nemotron_shortcut_gdp_recur(
 #pragma unroll
   for (int t = 0; t < T_STEPS; ++t) {
     // Let the gated norm set up its indices during the final token.
-    if (overlap && t == T_STEPS - 1 && tid == 0)
+    if (!PDL_EARLY && overlap && t == T_STEPS - 1 && tid == 0)
       asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     const float2 al = make_float2(sAlpha[t], sAlpha[t]);
 #pragma unroll
@@ -403,8 +413,15 @@ def load_kernels(
     return loaded
 
 
+def _pdl_early() -> bool:
+    from .resid_fast import pdl_early
+
+    return pdl_early()
+
+
 def _cuda_func(device: torch.device, T: int, rows: int, rpl: int, lanes: int):
-    key = (device.index, T, rows, rpl, lanes)
+    early = _pdl_early()
+    key = (device.index, T, rows, rpl, lanes, early)
     fn = _CUDA_FUNCS.get(key)
     if fn is None:
         defines = [
@@ -413,6 +430,8 @@ def _cuda_func(device: torch.device, T: int, rows: int, rpl: int, lanes: int):
             f"-DRPL={rpl}",
             f"-DLANES={lanes}",
         ]
+        if early:
+            defines.append("-DPDL_EARLY=1")
         fn = _CUDA_FUNCS[key] = load_kernels(
             device, _CUDA_SRC, f"{KERNEL_NAME}.cu", defines, (KERNEL_NAME,)
         )[0]
@@ -532,8 +551,34 @@ def gdp_recur_mtp_cuda(
     # fmt: on
     types = (P,) * 12 + (ctypes.c_int, L, ctypes.c_float, ctypes.c_int) + (L,) * 26
     stream = cu.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
-    (err,) = cu.cuLaunchKernel(
-        fn, B * H, HEAD_V // rows, 1, threads, 1, 1, 0, stream, (vals, types), 0
-    )
+    if _pdl_early():
+        from . import path_counters
+
+        path_counters.count("pdl_early.gdp_recur", B * T)
+        (err,) = cu.cuLaunchKernelEx(
+            _pdl_config(B * H, HEAD_V // rows, threads, stream), fn, (vals, types), 0
+        )
+    else:
+        (err,) = cu.cuLaunchKernel(
+            fn, B * H, HEAD_V // rows, 1, threads, 1, 1, 0, stream, (vals, types), 0
+        )
     assert err == cu.CUresult.CUDA_SUCCESS, err
     return output, initial_state
+
+
+def _pdl_config(grid_x: int, grid_y: int, threads: int, stream):
+    """A cuLaunchKernelEx config with programmatic stream serialization (the
+    PDL_EARLY program waits for the previous grid itself)."""
+    from cuda.bindings import driver as cu
+
+    attr = cu.CUlaunchAttribute()
+    attr.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
+    attr.value.programmaticStreamSerializationAllowed = 1
+    config = cu.CUlaunchConfig()
+    config.gridDimX, config.gridDimY, config.gridDimZ = grid_x, grid_y, 1
+    config.blockDimX, config.blockDimY, config.blockDimZ = threads, 1, 1
+    config.sharedMemBytes = 0
+    config.hStream = stream
+    config.attrs = [attr]
+    config.numAttrs = 1
+    return config

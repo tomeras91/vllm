@@ -62,6 +62,8 @@ from vllm.model_executor.models.utils import (
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from . import glue_flags as _glue
+from . import path_counters
 from . import resid_fast as _resid_fast
 from . import resid_quant as _resid_quant
 from .gdp import (
@@ -71,6 +73,7 @@ from .gdp import (
     gdp_state_shape,
 )
 from .mlp import NemotronShortcutMLP
+from . import fc2_hold
 from .moe import NemotronShortcutMoE
 from .sdsa import (
     SdsaAttention,
@@ -84,6 +87,28 @@ from .sdsa.sdsa_cache import (
 )
 
 logger = init_logger(__name__)
+
+
+def _lm_head_fp8_backend(lm_head: nn.Module) -> None:
+    """Pin the FP8 LM head's bmm_fp8 backend (VLLM_NS_LMHEAD_FP8_BACKEND), once
+    per head; a head whose kernel takes no backend keeps its default."""
+    backend = _glue.LMHEAD_FP8_BACKEND
+    if backend is None:
+        return
+    if getattr(lm_head, "_ns_fp8_backend_checked", False):
+        path_counters.count("lmhead_fp8_backend." + lm_head._ns_fp8_backend_state)
+        return
+    kernel = getattr(getattr(lm_head, "quant_method", None), "kernel", None)
+    supported = type(kernel).__name__ == "FlashInferFp8LinearKernel"
+    if supported:
+        kernel.bmm_fp8_backend = backend
+    lm_head._ns_fp8_backend_state = backend if supported else "unsupported"
+    lm_head._ns_fp8_backend_checked = True
+    logger.info(
+        "Nemotron Shortcut LM head FP8 backend: %s (kernel %s)",
+        lm_head._ns_fp8_backend_state,
+        type(kernel).__name__,
+    )
 
 
 class NemotronShortcutAttention(nn.Module):
@@ -584,6 +609,7 @@ class ShortcutMoEAttentionLayer(ShortcutMoELayer):
             and isinstance(self.self_attn, NemotronShortcutSparseAttention)
             and getattr(self.self_attn.attn.core.impl, "nvfp4_native", False)
         )
+        self.moe.runner.hold_fc2 = self.moe.runner.early_experts and fc2_hold.ENABLED
 
     def mixer_projections(
         self, hidden_states: torch.Tensor
@@ -957,9 +983,11 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SupportsEagle
         )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        _lm_head_fp8_backend(self.lm_head)
         return self.logits_processor(self.lm_head, hidden_states)
 
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        _lm_head_fp8_backend(self.lm_head)
         return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
     @classmethod

@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, NamedTuple, TypeVar
 
 import torch
 
+import vllm.envs as envs
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import in_piecewise_cudagraph
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
@@ -32,7 +34,9 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     _resolve_layer_name,
     get_layer_from_name,
 )
+from vllm.models.nemotron_shortcut.nvidia import fc2_hold
 from vllm.models.nemotron_shortcut.nvidia import path_counters
+from vllm.models.nemotron_shortcut.nvidia.moe import ar_merge
 from vllm.models.nemotron_shortcut.nvidia.moe.experts import (
     DispatchedTokens,
     combine_tokens,
@@ -92,6 +96,9 @@ class _Combined:
     # until the compute stream waits for that.
     fused_output: torch.Tensor | None = None
     dispatch_inputs: tuple | None = None
+    # VLLM_NS_MOE_AR_MERGE: the flat buffer whose head `output` is; the shared
+    # experts' output goes after it, and one all-reduce reduces both.
+    merged: torch.Tensor | None = None
 
 
 class StagedDispatch(NamedTuple):
@@ -171,6 +178,11 @@ class NemotronShortcutMoERunner(MoERunner):
         if self.moe_config.is_sequence_parallel:
             raise NotImplementedError("staged MoE does not support sequence parallel")
         self.early_experts = False
+        # With early_experts: hold FC2 until the SDSA decode attention (fc2_hold).
+        self.hold_fc2 = False
+        # (shared MLP,) when the layer runs the merged all-reduce finish
+        # (VLLM_NS_MOE_AR_MERGE; set by the layer, a tuple so it is no submodule).
+        self.ns_merge_mlp: tuple | None = None
         slots = 2 if self.enable_dbo else 1
         self._routed: list[_Routed | None] = [None] * slots
         self._combined: list[_Combined | None] = [None] * slots
@@ -302,6 +314,150 @@ class NemotronShortcutMoERunner(MoERunner):
             dependency, output_template, shared_output, self._op_layer_name()
         )
 
+    def finish_staged_merged(
+        self,
+        dependency: torch.Tensor,
+        output_template: torch.Tensor,
+        shared_q: torch.Tensor,
+        shared_sf: torch.Tensor,
+        split: bool,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """`finish_staged` / `finish_staged_split` given the shared experts' down
+        projection input (`NemotronShortcutMLP.down_input`) instead of their
+        output: the finish runs the down projection into the merged all-reduce
+        buffer (VLLM_NS_MOE_AR_MERGE; moe/ar_merge.py)."""
+        if split:
+            return torch.ops.vllm.nemotron_shortcut_moe_finish_split_m(
+                dependency, output_template, shared_q, shared_sf, self._op_layer_name()
+            )
+        return torch.ops.vllm.nemotron_shortcut_moe_finish_m(
+            dependency, output_template, shared_q, shared_sf, self._op_layer_name()
+        )
+
+    def _merge_buffer(
+        self, routed: _Routed, x: torch.Tensor, rows: torch.Tensor | None
+    ) -> torch.Tensor | None:
+        """The merged all-reduce buffer for this call, or None (the stock path)."""
+        if self.ns_merge_mlp is None:
+            return None
+        cfg = self.moe_config
+        kernel = self._quant_method.moe_kernel
+        experts = None if kernel is None else kernel.fused_experts
+        if not (
+            rows is None
+            and routed.pre_transform_trunc_size is None
+            and cfg.tp_size > 1
+            and cfg.ep_size == 1
+            and cfg.dp_size == 1
+            and cfg.pcp_size == 1
+            and not cfg.is_sequence_parallel
+            and not self.enable_dbo
+            and not cfg.is_lora_enabled
+            and self.routed_output_transform is not None
+            and not getattr(self.routed_output_transform, "reduce_commutative", False)
+            and not self._fused_output_is_reduced
+            and x.dtype == torch.bfloat16
+            and hasattr(experts, "ns_output_override")
+        ):
+            path_counters.count("moe_ar_merge.ineligible", x.shape[0])
+            return None
+        (mlp,) = self.ns_merge_mlp
+        num_tokens, latent = x.shape
+        hidden = mlp.down_proj.output_size_per_partition
+        buf = ar_merge.buffer(num_tokens, latent, hidden, x)
+        if not ar_merge.oneshot_ok(buf.view(-1, hidden)):
+            path_counters.count("moe_ar_merge.not_oneshot", num_tokens)
+            return None
+        return buf
+
+    def _reduce_merged(
+        self,
+        combined: _Combined,
+        output: torch.Tensor,
+        shared_q: torch.Tensor,
+        shared_sf: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """(shared output, latent routed output, reduced) as the stock finish
+        has them before the routed scale: both reduced by one all-reduce where
+        the merge applies (`combined.merged`), else the stock reductions."""
+        assert self.ns_merge_mlp is not None
+        (mlp,) = self.ns_merge_mlp
+        buf = combined.merged
+        if buf is not None:
+            num_tokens, latent = output.shape
+            hidden = mlp.down_proj.output_size_per_partition
+            view = ar_merge.shared_view(buf, num_tokens, latent, hidden)
+            shared_output = mlp.down(shared_q, shared_sf, out=view)
+            if shared_output is view:
+                path_counters.count("moe_ar_merge.merged", num_tokens)
+                reduced = tensor_model_parallel_all_reduce(buf.view(-1, hidden))
+                flat = reduced.view(-1)
+                shared = ar_merge.shared_view(flat, num_tokens, latent, hidden)
+                routed = ar_merge.latent_view(flat, num_tokens, latent)
+                if envs.VLLM_NS_MOE_AR_MERGE_CHECK:
+                    self._check_merged(
+                        buf, num_tokens, latent, hidden, shared, routed, shared_q, shared_sf
+                    )
+                return shared, routed, True
+            path_counters.count("moe_ar_merge.down_no_out", num_tokens)
+        else:
+            path_counters.count("moe_ar_merge.stock", output.shape[0])
+            shared_output = mlp.down(shared_q, shared_sf)
+        output, reduced = self._maybe_reduce_routed_output_before_transform(
+            output, self._fused_output_is_reduced
+        )
+        shared_output = self._maybe_reduce_shared_expert_output(shared_output, reduced)
+        return shared_output, output, reduced
+
+    def _check_merged(
+        self,
+        buf: torch.Tensor,
+        num_tokens: int,
+        latent: int,
+        hidden: int,
+        shared: torch.Tensor,
+        routed: torch.Tensor,
+        shared_q: torch.Tensor,
+        shared_sf: torch.Tensor,
+    ) -> None:
+        """VLLM_NS_MOE_AR_MERGE_CHECK (outside CUDA graph capture): the stock
+        shared down projection (its own output tensor) and the stock two
+        all-reduces of the same partials, compared byte for byte."""
+        if torch.cuda.is_current_stream_capturing():
+            return
+        assert self.ns_merge_mlp is not None
+        (mlp,) = self.ns_merge_mlp
+        partial = ar_merge.shared_view(buf, num_tokens, latent, hidden)
+        ref_partial = mlp.down(shared_q, shared_sf)
+        ref_routed = tensor_model_parallel_all_reduce(
+            ar_merge.latent_view(buf, num_tokens, latent).clone()
+        )
+        ref_shared = tensor_model_parallel_all_reduce(ref_partial)
+
+        def same(a: torch.Tensor, b: torch.Tensor) -> bool:
+            return torch.equal(a.view(torch.int16), b.view(torch.int16))
+
+        checks = {
+            "gemm": same(ref_partial, partial),
+            "routed": same(ref_routed, routed),
+            "shared": same(ref_shared, shared),
+        }
+        for name, ok in checks.items():
+            path_counters.count(
+                f"moe_ar_merge.check_{name}_" + ("equal" if ok else "differ"),
+                num_tokens,
+            )
+        if not all(checks.values()):
+            logger.warning(
+                "%s: merged MoE all-reduce path differs from the stock one: %s "
+                "(max |diff| gemm %s, routed %s, shared %s)",
+                self.layer_name,
+                checks,
+                (ref_partial.float() - partial.float()).abs().max().item(),
+                (ref_routed.float() - routed.float()).abs().max().item(),
+                (ref_shared.float() - shared.float()).abs().max().item(),
+            )
+
     def _begin_impl(
         self,
         hidden_states: torch.Tensor,
@@ -312,9 +468,6 @@ class NemotronShortcutMoERunner(MoERunner):
         if self._routed[slot] is not None or self._combined[slot] is not None:
             raise RuntimeError(f"{self.layer_name}: a staged forward is pending")
         if self.overlaps_transport:
-            assert fc1_input_fp8 is None, (
-                "the FP8 routed read needs the synchronous route"
-            )
             logger.info_once(
                 "Nemotron Shortcut MoE: all-gather and reduce-scatter run on a "
                 "side stream, overlapped with the mixer and the shared experts"
@@ -326,11 +479,27 @@ class NemotronShortcutMoERunner(MoERunner):
                 and torch.cuda.is_current_stream_capturing()
                 and not in_piecewise_cudagraph()
             )
-            if _dispatch_quantizes(kernel.fused_experts):
+            quantizing = _dispatch_quantizes(kernel.fused_experts)
+            if fc1_input_fp8 is not None:
+                # The FP8 routed read (VLLM_NS_FC1_FP8_DP) needs the
+                # synchronous route: only the quantizing dispatch below routes
+                # on this stream. Otherwise use the bf16 read.
+                path_counters.count(
+                    "moe_fc1_fp8_dp." + ("taken" if quantizing else "fallback"),
+                    hidden_states.shape[0],
+                )
+                if not quantizing:
+                    fc1_input_fp8 = None
+            if quantizing:
                 # With the entire NVFP4 dispatch on the side stream, CUDA
                 # graph capture hit an illegal memory access. Keep routing
                 # and quantization together so only the gather crosses streams.
-                routed = self._route(hidden_states, router_logits, dispatch=False)
+                routed = self._route(
+                    hidden_states,
+                    router_logits,
+                    dispatch=False,
+                    fc1_input_fp8=fc1_input_fp8,
+                )
                 quantized = quantize_for_dispatch(kernel, routed.hidden_states)
 
                 def gather() -> DispatchedTokens:
@@ -364,7 +533,10 @@ class NemotronShortcutMoERunner(MoERunner):
                 with torch.cuda.stream(side), self._sequence_parallel_context():
                     # Keep the PDL expert kernel from starting before NCCL finishes.
                     routed.tokens.topk_ids.new_full((1,), 1)
-                    combined = self._run_dispatched_experts(routed, routed.tokens)
+                    if self.hold_fc2:
+                        combined = self._run_held_experts(routed, routed.tokens, side)
+                    else:
+                        combined = self._run_dispatched_experts(routed, routed.tokens)
                 routed.tokens = None
                 combined.dispatch_inputs = (routed, hidden_states, router_logits)
                 self._combined[slot] = combined
@@ -460,6 +632,8 @@ class NemotronShortcutMoERunner(MoERunner):
             raise RuntimeError(f"{self.layer_name}: begin_staged was not called")
         self._routed[slot] = None
         if self._combined[slot] is not None:
+            if self.hold_fc2:
+                fc2_hold.flush(dependency.device)
             return torch.empty_like(dependency)
         with self._sequence_parallel_context():
             if routed.tokens is None:
@@ -480,17 +654,40 @@ class NemotronShortcutMoERunner(MoERunner):
             if rows is not None:
                 path_counters.count("mtp_routed_experts.all_rows", num_tokens)
             rows = None
-        output = self.routed_experts.forward_modular(
-            x=x, topk_weights=weights, topk_ids=ids
-        )
+        merged = self._merge_buffer(routed, x, rows)
+        experts = None
+        if merged is not None:
+            # The routed experts write their output into the merged buffer's head.
+            experts = self._quant_method.moe_kernel.fused_experts
+            experts.ns_output_override = ar_merge.latent_view(
+                merged, num_tokens, x.shape[1]
+            )
+            experts.ns_override_used = False
+        try:
+            output = self.routed_experts.forward_modular(
+                x=x, topk_weights=weights, topk_ids=ids
+            )
+        finally:
+            if experts is not None:
+                experts.ns_output_override = None
         if isinstance(output, UnfinalizedMoEOutput):
             raise NotImplementedError("staged MoE needs a finalized output")
         output = self._maybe_combine(None, output)
         assert isinstance(output, torch.Tensor)
+        if experts is not None:
+            assert merged is not None
+            if experts.ns_override_used:
+                output = ar_merge.latent_view(merged, num_tokens, x.shape[1])
+            else:
+                path_counters.count("moe_ar_merge.override_unused", num_tokens)
+                merged = None
         if rows is not None:
             output = _scatter_rows(output, rows, num_tokens)
         return _Combined(
-            output, routed.pre_transform_trunc_size, routed.post_transform_trunc_size
+            output,
+            routed.pre_transform_trunc_size,
+            routed.post_transform_trunc_size,
+            merged=merged,
         )
 
     def _run_dispatched_experts(
@@ -517,6 +714,43 @@ class NemotronShortcutMoERunner(MoERunner):
             fused_output,
         )
 
+    def _run_held_experts(
+        self, routed: _Routed, tokens: DispatchedTokens, side: torch.cuda.Stream
+    ) -> _Combined:
+        """`_run_dispatched_experts` on the side stream (the caller's current
+        stream), with FC2 and the reduce-scatter left to `fc2_hold`'s release."""
+        kernel = self._quant_method.moe_kernel
+        assert kernel is not None
+        with fc2_hold.deferred_gemm2() as gemm2:
+            fused_output = run_experts(
+                kernel, self.routed_experts, tokens, self.routed_experts.activation
+            )
+        output = fused_output.new_empty(tokens.output_shape)
+
+        def release(event: torch.cuda.Event | None) -> None:
+            if event is not None:
+                side.wait_event(event)
+            with torch.cuda.stream(side), self._sequence_parallel_context():
+                if event is not None:
+                    # Keep FC2's PDL launch from overtaking the wait.
+                    tokens.topk_ids.new_full((1,), 1)
+                for launch, args, kwargs in gemm2:
+                    launch(*args, **kwargs)
+                combine_tokens(kernel, tokens, fused_output, output)
+            self._combine_done.record(side)
+
+        if gemm2:
+            fc2_hold.hold(output.device, release)
+        else:
+            # No tokens: nothing to hold.
+            release(None)
+        return _Combined(
+            output,
+            routed.pre_transform_trunc_size,
+            routed.post_transform_trunc_size,
+            fused_output,
+        )
+
     if TYPE_CHECKING:
 
         @overload
@@ -530,8 +764,13 @@ class NemotronShortcutMoERunner(MoERunner):
         ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
     def _finish_impl(
-        self, shared_output: torch.Tensor | None, split: bool = False
+        self,
+        shared_output: torch.Tensor | None,
+        split: bool = False,
+        shared_q: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """`shared_q`: the shared down projection's input instead of
+        `shared_output` (VLLM_NS_MOE_AR_MERGE)."""
         slot = self._slot
         combined = self._combined[slot]
         if combined is None:
@@ -539,14 +778,26 @@ class NemotronShortcutMoERunner(MoERunner):
         self._combined[slot] = None
         if combined.fused_output is not None:
             current_stream().wait_event(self._combine_done)
-        # The same steps as MoERunner.forward after its custom op.
-        output = combined.output
-        if combined.pre_transform_trunc_size is not None:
-            output = output[..., : combined.pre_transform_trunc_size]
-        output, reduced = self._maybe_reduce_routed_output_before_transform(
-            output, self._fused_output_is_reduced
-        )
-        shared_output = self._maybe_reduce_shared_expert_output(shared_output, reduced)
+        if shared_q is not None:
+            # The shared down projection runs here; merged all-reduce or stock.
+            output = combined.output
+            if combined.pre_transform_trunc_size is not None:
+                output = output[..., : combined.pre_transform_trunc_size]
+                combined.merged = None
+            shared_output, output, reduced = self._reduce_merged(
+                combined, output, *shared_q
+            )
+        else:
+            # The same steps as MoERunner.forward after its custom op.
+            output = combined.output
+            if combined.pre_transform_trunc_size is not None:
+                output = output[..., : combined.pre_transform_trunc_size]
+            output, reduced = self._maybe_reduce_routed_output_before_transform(
+                output, self._fused_output_is_reduced
+            )
+            shared_output = self._maybe_reduce_shared_expert_output(
+                shared_output, reduced
+            )
         shared_output, output = self._maybe_apply_routed_scale_to_output(
             shared_output, output
         )
@@ -715,6 +966,51 @@ def _finish_split_fake(
     return torch.empty_like(output_template), torch.empty_like(output_template)
 
 
+def _finish_m(
+    dependency: torch.Tensor,
+    output_template: torch.Tensor,
+    shared_q: torch.Tensor,
+    shared_sf: torch.Tensor,
+    layer_name: _LayerNameType,
+) -> torch.Tensor:
+    output = _runner(layer_name)._finish_impl(None, shared_q=(shared_q, shared_sf))
+    return output.to(output_template.dtype)
+
+
+def _finish_m_fake(
+    dependency: torch.Tensor,
+    output_template: torch.Tensor,
+    shared_q: torch.Tensor,
+    shared_sf: torch.Tensor,
+    layer_name: _LayerNameType,
+) -> torch.Tensor:
+    return torch.empty_like(output_template)
+
+
+def _finish_split_m(
+    dependency: torch.Tensor,
+    output_template: torch.Tensor,
+    shared_q: torch.Tensor,
+    shared_sf: torch.Tensor,
+    layer_name: _LayerNameType,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    shared, output = _runner(layer_name)._finish_impl(
+        None, split=True, shared_q=(shared_q, shared_sf)
+    )
+    # Both are fresh all-reduce outputs (or views of one), never an input's memory.
+    return shared.to(output_template.dtype), output.to(output_template.dtype)
+
+
+def _finish_split_m_fake(
+    dependency: torch.Tensor,
+    output_template: torch.Tensor,
+    shared_q: torch.Tensor,
+    shared_sf: torch.Tensor,
+    layer_name: _LayerNameType,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(output_template), torch.empty_like(output_template)
+
+
 direct_register_custom_op(
     op_name="nemotron_shortcut_moe_begin",
     op_func=_begin,
@@ -744,4 +1040,14 @@ direct_register_custom_op(
     op_name="nemotron_shortcut_moe_finish_split",
     op_func=_finish_split,
     fake_impl=_finish_split_fake,
+)
+direct_register_custom_op(
+    op_name="nemotron_shortcut_moe_finish_m",
+    op_func=_finish_m,
+    fake_impl=_finish_m_fake,
+)
+direct_register_custom_op(
+    op_name="nemotron_shortcut_moe_finish_split_m",
+    op_func=_finish_split_m,
+    fake_impl=_finish_split_m_fake,
 )

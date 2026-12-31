@@ -86,7 +86,14 @@ class FlashInferFp8LinearKernel(Fp8LinearKernel):
         output_shape: list,
     ) -> torch.Tensor:
         return flashinfer_scaled_fp8_mm(
-            A, B, out_dtype=out_dtype, scale_a=As, scale_b=Bs, bias=bias
+            A,
+            B,
+            out_dtype=out_dtype,
+            scale_a=As,
+            scale_b=Bs,
+            bias=bias,
+            # A per-layer bmm_fp8 backend a model may set (None: default).
+            backend=getattr(self, "bmm_fp8_backend", None),
         )
 
 

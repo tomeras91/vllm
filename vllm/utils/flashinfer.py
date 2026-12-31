@@ -1407,7 +1407,9 @@ def flashinfer_scaled_fp8_mm(
     scale_b: torch.Tensor,
     out_dtype: torch.dtype,
     bias: torch.Tensor | None = None,
+    backend: str | None = None,
 ) -> torch.Tensor:
+    """`backend`: a bmm_fp8 backend for this call (None: the default choice)."""
     assert a.ndim == 2 and b.ndim == 2
     assert a.shape[1] == b.shape[0]
     assert scale_a.numel() == 1 and scale_b.numel() == 1
@@ -1423,7 +1425,7 @@ def flashinfer_scaled_fp8_mm(
         scale_b,
         out_dtype,
         # Autotuned "auto" can switch backends between M buckets.
-        "cutlass" if envs.VLLM_BATCH_INVARIANT else "auto",
+        "cutlass" if envs.VLLM_BATCH_INVARIANT else (backend or "auto"),
     ).view(a.shape[0], b.shape[1])
 
     if bias is not None:

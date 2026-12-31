@@ -233,6 +233,10 @@ if TYPE_CHECKING:
     ] = "relax"
     VLLM_USE_FUSED_MOE_GROUPED_TOPK: bool = True
     VLLM_MOE_SKIP_PADDING: bool = True
+    VLLM_NS_SDSA_EARLY_Q_QUANT: bool = False
+    VLLM_NS_FC1_FP8_DP: bool = True
+    VLLM_NS_RESID_MAXNREG: int = 0
+    VLLM_NS_LMHEAD_FP8_BACKEND: str = ""
     VLLM_DSV41_EXPERT_COUNTS: str = ""
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
@@ -373,6 +377,9 @@ if TYPE_CHECKING:
     VLLM_TEST_FORCE_LOAD_FORMAT: str = "dummy"
     VLLM_MOE_ROUTING_SIMULATION_STRATEGY: str = ""
     VLLM_MOE_ROUTING_SIMULATION_SKIP_MASKED: bool = False
+    VLLM_NS_MOE_AR_MERGE: bool = False
+    VLLM_NS_MOE_AR_MERGE_CHECK: bool = False
+    VLLM_NS_PDL_EARLY: bool = False
     VLLM_PROCESS_NAME_PREFIX: str = "VLLM"
     VLLM_USE_SIMPLE_KV_OFFLOAD: bool = False
     VLLM_USE_SPINLOOP_EXT: bool = False
@@ -1841,6 +1848,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Under DP, TRT-LLM block-FP8/MXFP8 monolithic MoE then takes vLLM's
     # routing instead of routing from logits; 0 restores the kernel's routing.
     "VLLM_MOE_SKIP_PADDING": lambda: bool(int(os.getenv("VLLM_MOE_SKIP_PADDING", "1"))),
+    # Nemotron Shortcut opt-in decode glue changes (see
+    # vllm/models/nemotron_shortcut/nvidia/glue_flags.py). Registered here so
+    # they enter the compile cache key: the first two change the traced graph.
+    "VLLM_NS_SDSA_EARLY_Q_QUANT": lambda: os.getenv("VLLM_NS_SDSA_EARLY_Q_QUANT", "0")
+    == "1",
+    "VLLM_NS_FC1_FP8_DP": lambda: os.getenv("VLLM_NS_FC1_FP8_DP", "1") == "1",
+    "VLLM_NS_RESID_MAXNREG": lambda: int(os.getenv("VLLM_NS_RESID_MAXNREG", "0") or 0),
+    "VLLM_NS_LMHEAD_FP8_BACKEND": lambda: os.getenv("VLLM_NS_LMHEAD_FP8_BACKEND", ""),
     # DeepSeek-V4.1 on ROCm with the AITER MegaMoE experts: a directory to write
     # each DP rank's routed-expert load into (`expert_counts_dp<rank>.npz`,
     # rewritten every 60 s and at exit), the input of the expert placement
@@ -2113,6 +2128,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MOE_ROUTING_SIMULATION_SKIP_MASKED": lambda: bool(
         int(os.getenv("VLLM_MOE_ROUTING_SIMULATION_SKIP_MASKED", "0"))
     ),
+    # Nemotron Shortcut MoE under TP: reduce the routed latent partials and the
+    # shared experts' partial output with one all-reduce of a single buffer
+    # instead of two (the same one-shot kernel, so bit-identical).
+    "VLLM_NS_MOE_AR_MERGE": lambda: bool(int(os.getenv("VLLM_NS_MOE_AR_MERGE", "0"))),
+    # With VLLM_NS_MOE_AR_MERGE, also run the two separate all-reduces outside
+    # CUDA graph capture and compare their bytes with the merged one's.
+    "VLLM_NS_MOE_AR_MERGE_CHECK": lambda: bool(
+        int(os.getenv("VLLM_NS_MOE_AR_MERGE_CHECK", "0"))
+    ),
+    # Nemotron Shortcut kernels trigger their programmatic dependent launch
+    # right after their own griddepcontrol.wait (scheduling only).
+    "VLLM_NS_PDL_EARLY": lambda: bool(int(os.getenv("VLLM_NS_PDL_EARLY", "0"))),
     # Regex timeout for use by the vLLM tool parsing plugins.
     "VLLM_TOOL_PARSE_REGEX_TIMEOUT_SECONDS": lambda: int(
         os.getenv("VLLM_TOOL_PARSE_REGEX_TIMEOUT_SECONDS", "1")

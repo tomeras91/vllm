@@ -11,15 +11,30 @@
 Each needs a FlashInfer build that exposes the clamp. Without one, BF16 and
 MXFP8 fall back to the Triton experts (`experts.py`); NVFP4 has no Triton
 experts and refuses to start.
+
+Opt-in (VLLM_NS_KF_MOE=1): NVFP4 calls of the expert-parallel shard (128 local
+experts x 7168) run the Kernel Factory kernel of kf_moe.py instead, when it
+takes them; the others run FlashInfer's. The choice is made per call, so each
+CUDA graph keeps the path its capture took. VLLM_NS_PATH_COUNTERS=1 counts the
+path of every NVFP4 call (moe_nvfp4.kf.<fused|dec|big>,
+moe_nvfp4.flashinfer.<why>). VLLM_NS_KF_MOE_MAX_M overrides the largest call
+the KF workspace is sized for (default: max_num_batched_tokens x DP x PCP).
+VLLM_NS_KF_MOE_CHECK=N (a debugging aid; it syncs) also runs FlashInfer's kernel
+on the first N eager calls the KF kernel takes in each process and logs the
+difference (relative L2, max abs, share within 1e-2 + 1e-2 |ref|); with
+VLLM_NS_KF_MOE_CHECK_TRIGGER=<path>, only once that file exists (so that the
+startup's dummy runs do not use them up).
 """
 
 import functools
+import os
 from typing import Any
 
 import torch
 
 import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -48,6 +63,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Static,
 )
 from vllm.model_executor.utils import refill_derived
+from vllm.models.nemotron_shortcut.nvidia import path_counters
+from vllm.models.nemotron_shortcut.nvidia.moe import kf_moe
 from vllm.models.nemotron_shortcut.nvidia.moe.config import (
     activation_clamp,
     cutlass_chunk_size,
@@ -56,6 +73,8 @@ from vllm.models.nemotron_shortcut.nvidia.moe.config import (
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import flashinfer_cutlass_fused_moe, has_flashinfer_cutedsl
 from vllm.utils.func_utils import supports_kw
+
+logger = init_logger(__name__)
 
 
 @functools.cache
@@ -73,6 +92,17 @@ def _activation_type() -> Any:
 # so one buffer per device and size serves them all, inside CUDA graphs too.
 # Never freed: captured graphs keep its address.
 _cutlass_workspaces: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+_KF_MOE = os.environ.get("VLLM_NS_KF_MOE", "0") == "1"
+_KF_MOE_CHECK = [int(os.environ.get("VLLM_NS_KF_MOE_CHECK", "0"))]
+_KF_MOE_DECLINED: set[str] = set()  # reasons already logged
+_KF_MOE_CHECK_TRIGGER = os.environ.get("VLLM_NS_KF_MOE_CHECK_TRIGGER", "")
+
+
+def _kf_check_due() -> bool:
+    if _KF_MOE_CHECK[0] <= 0 or torch.cuda.is_current_stream_capturing():
+        return False
+    return not _KF_MOE_CHECK_TRIGGER or os.path.exists(_KF_MOE_CHECK_TRIGGER)
 
 
 @functools.cache
@@ -542,6 +572,15 @@ class NemotronShortcutCuteDslNvFp4Experts(FlashInferCuteDSLExperts):
         super().__init__(moe_config, quant_config, per_token_activation)
         self.clamp = activation_clamp(moe_config)
         self.clamp_limit = _clamp_limit(moe_config)
+        # The most tokens a call takes: a full batch from every DP (and PCP)
+        # rank, as the all-gather dispatch hands each EP rank all of them.
+        self.kf_max_num_tokens = int(
+            os.environ.get("VLLM_NS_KF_MOE_MAX_M", "0")
+        ) or (moe_config.max_num_tokens * parallel.dp_size * parallel.pcp_size)
+        # Set by the staged runner around one call (VLLM_NS_MOE_AR_MERGE): the
+        # buffer the routed output goes to instead of `output` (moe/ar_merge.py).
+        self.ns_output_override: torch.Tensor | None = None
+        self.ns_override_used = False
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         super().process_weights_after_loading(layer)
@@ -549,6 +588,14 @@ class NemotronShortcutCuteDslNvFp4Experts(FlashInferCuteDSLExperts):
             raise NotImplementedError(
                 "Nemotron Shortcut NVFP4 experts do not support localized MoE shards"
             )
+        if _KF_MOE and tuple(layer.w13_weight.shape) == (
+            kf_moe.E,
+            kf_moe.I,
+            kf_moe.H // 2,
+        ):
+            # Before the memory profiling, so that the KV cache is sized
+            # around the workspace (one per device, shared by every layer).
+            kf_moe.prepare(layer.w13_weight.device, self.kf_max_num_tokens)
 
     def apply(
         self,
@@ -572,12 +619,41 @@ class NemotronShortcutCuteDslNvFp4Experts(FlashInferCuteDSLExperts):
         assert self.w1_scale is not None and self.w2_scale is not None
         assert a1q_scale is not None
         assert not apply_router_weight_on_input
+        topk_ids = topk_ids.to(torch.int32).contiguous()
+        topk_weights = topk_weights.float().contiguous()
+        override = self.ns_output_override
+        if (
+            override is not None
+            and override.shape == output.shape
+            and override.dtype == output.dtype
+            and override.is_contiguous()
+        ):
+            output = override
+            self.ns_override_used = True
+        if self._kf_apply(
+            output, hidden_states, a1q_scale, w1, w2, topk_weights, topk_ids
+        ):
+            return
+        self._flashinfer_apply(
+            output, hidden_states, a1q_scale, w1, w2, topk_weights, topk_ids
+        )
+
+    def _flashinfer_apply(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        a1q_scale: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> None:
         _cute_dsl_fused_moe()(
             x=hidden_states,
             # (M, K // 16) block scales; the functional API wants (M, K // 16, 1).
             x_sf=a1q_scale.unsqueeze(-1),
-            token_selected_experts=topk_ids.to(torch.int32).contiguous(),
-            token_final_scales=topk_weights.float().contiguous(),
+            token_selected_experts=topk_ids,
+            token_final_scales=topk_weights,
             w1_weight=w1,
             w1_weight_sf=self.w1_scale,
             w1_alpha=self.g1_alphas,
@@ -593,4 +669,77 @@ class NemotronShortcutCuteDslNvFp4Experts(FlashInferCuteDSLExperts):
             activation_type=int(_activation_type().ClampedRelu2),
             clamped_relu2_limit=self.clamp_limit,
             routing_weights_before_fc2=True,
+        )
+
+    def _kf_apply(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        a1q_scale: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> bool:
+        """Run apply's call with the KF kernel if it is enabled and takes the
+        call; return whether it ran. Counts the call's path either way."""
+        num_tokens = hidden_states.shape[0]
+        if not _KF_MOE:
+            path_counters.count("moe_nvfp4.flashinfer.off", num_tokens)
+            return False
+        why = kf_moe.try_run(
+            hidden_states,
+            a1q_scale,
+            topk_ids,
+            topk_weights,
+            w1,
+            self.w1_scale,
+            self.g1_alphas,
+            self.a2_gscale,
+            w2,
+            self.w2_scale,
+            self.g2_alphas,
+            self.clamp_limit,
+            self.local_expert_offset,
+            self.global_num_experts,
+            self.topk,
+            output,
+        )
+        if why is None:
+            path = kf_moe.path_of(num_tokens)
+            path_counters.count(f"moe_nvfp4.kf.{path}", num_tokens)
+            if _kf_check_due():
+                _KF_MOE_CHECK[0] -= 1
+                self._kf_check(
+                    output, hidden_states, a1q_scale, w1, w2, topk_weights, topk_ids
+                )
+            return True
+        path_counters.count(f"moe_nvfp4.flashinfer.{why}", num_tokens)
+        if why not in _KF_MOE_DECLINED:
+            _KF_MOE_DECLINED.add(why)
+            logger.info(
+                "KF MoE declined a call (%s, M=%d): FlashInfer's kernel ran it "
+                "(logged once per reason)",
+                why,
+                num_tokens,
+            )
+        return False
+
+    def _kf_check(self, output, hidden_states, a1q_scale, w1, w2, *topk) -> None:
+        """Log how far the KF kernel's output is from FlashInfer's on this
+        call (VLLM_NS_KF_MOE_CHECK)."""
+        ref = torch.empty_like(output)
+        self._flashinfer_apply(ref, hidden_states, a1q_scale, w1, w2, *topk)
+        got, ref = output.float(), ref.float()
+        err = (got - ref).abs()
+        logger.info(
+            "KF MoE check: M=%d offset=%d rel_l2=%.3e max_abs=%.4g "
+            "matched=%.6f ref_rms=%.4g finite=%s",
+            output.shape[0],
+            self.local_expert_offset,
+            float(err.norm() / ref.norm().clamp(min=1e-12)),
+            float(err.max()),
+            float((err <= 1e-2 + 1e-2 * ref.abs()).float().mean()),
+            float(ref.pow(2).mean().sqrt()),
+            bool(torch.isfinite(got).all()),
         )

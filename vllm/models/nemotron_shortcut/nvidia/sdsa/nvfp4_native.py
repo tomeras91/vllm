@@ -19,12 +19,26 @@ with an optional base-2 LSE (decode context parallelism). With few rows, each
 row's keys are split over several programs whose partial outputs merge by
 their LSEs. Outputs are not bit-identical to trtllm-gen's over the converted
 rows: the accumulation order differs.
+
+On by default (VLLM_NS_KF_SDSA=0 turns it off): calls of at least VLLM_NS_KF_SDSA_MIN_ROWS rows
+(default 1: every call) without lengths or LSE run the Kernel Factory kernel of
+kf_sdsa.py instead, when it takes them. The choice is made per call, so each
+CUDA graph keeps the path its capture took. VLLM_NS_PATH_COUNTERS=1 counts the path of every call
+(sdsa_decode.kf, sdsa_decode.triton.<why>).
 """
+
+import os
 
 import torch
 
+from vllm.models.nemotron_shortcut.nvidia import fc2_hold
+from vllm.models.nemotron_shortcut.nvidia import path_counters
+from vllm.models.nemotron_shortcut.nvidia.sdsa import kf_sdsa
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
+
+_KF = os.environ.get("VLLM_NS_KF_SDSA", "1") == "1"
+_KF_MIN_ROWS = int(os.environ.get("VLLM_NS_KF_SDSA_MIN_ROWS", "1"))
 
 _LOG2E = 1.4426950408889634
 # P is scaled by E4M3's largest normal before it is rounded to E4M3.
@@ -222,6 +236,7 @@ def _decode_kernel(
     SPLITS: tl.constexpr,
     PDL: tl.constexpr,
     EARLY_V: tl.constexpr,
+    PDL_EARLY: tl.constexpr = False,
 ):
     """One row's heads [HB block], over split program_id(2) of its keys: the
     output and LSE, or with SPLITS > 1 the FP32 partial output and its
@@ -250,6 +265,9 @@ def _decode_kernel(
         # The slot kernel only writes Slots. Load Q and Lengths while
         # it runs, then wait before consuming any slot.
         tl.extra.cuda.gdc_wait()
+        if PDL_EARLY:
+            # VLLM_NS_PDL_EARLY: let the combine (or the next kernel) launch.
+            tl.extra.cuda.gdc_launch_dependents()
     slot = tl.load(Slots + row * TOP_K + cols, mask=cols < hi, other=-1)
     group = tl.arange(0, 16)
     # The V scales of a tile are loaded a tile ahead: they are byte gathers
@@ -333,6 +351,7 @@ def _combine_kernel(
     H: tl.constexpr,
     SPLITS: tl.constexpr,
     HAS_LSE: tl.constexpr,
+    PDL: tl.constexpr = False,
 ):
     """A row's head from its splits' partial outputs (FP32), weighted by their
     LSEs: BF16 output, and its base-2 LSE if HAS_LSE."""
@@ -341,6 +360,10 @@ def _combine_kernel(
     rows = tl.num_programs(0)
     d = tl.arange(0, 256)
     splits = tl.arange(0, SPLITS)
+    if PDL:
+        # VLLM_NS_PDL_EARLY: launched with PDL; the partials come from the
+        # decode kernel.
+        tl.extra.cuda.gdc_wait()
     partial = PartML + ((splits * rows + row) * H + h) * 2
     m = tl.load(partial)
     sums = tl.load(partial + 1)
@@ -411,12 +434,22 @@ def decode(
     rows, heads, _ = query.shape
     if rows == 0:
         return
+    if _kf_decode(
+        query, kv, kv_scales, positions, requests, block_table, bmm1_scale,
+        bmm2_scale, out, lengths, lse,
+    ):
+        return
     top_k = positions.shape[1]
     k, v = kv
     k_scales, v_scales = kv_scales
     sms = num_compute_units(query.device.index)
     capability = torch.cuda.get_device_capability(query.device)
     splits, short_pipeline, pdl = decode_config(rows, sms, heads, top_k, capability)
+    early = _pdl_early()
+    if early:
+        from vllm.models.nemotron_shortcut.nvidia import path_counters
+
+        path_counters.count("pdl_early.sdsa_decode", rows)
     slots, part = scratch_views(*scratch, rows, top_k, heads, splits)
     chunk = min(1024 if lengths is None else 512, top_k)
     _slots_kernel[(rows, top_k // chunk)](
@@ -434,6 +467,8 @@ def decode(
         PDL=pdl,
         num_warps=4,
     )
+    if fc2_hold.ENABLED:
+        fc2_hold.after_slots(query.device)
     heads_per_program = max(16, triton.next_power_of_2(heads))
     part_out, part_ml = (out, out) if part is None else part
     out_scale = float(bmm2_scale) / _P_SCALE
@@ -464,6 +499,7 @@ def decode(
         SPLITS=splits,
         PDL=pdl,
         launch_pdl=pdl,
+        **({"PDL_EARLY": True} if pdl and early else {}),
         # Start V early only for unsplit SM100 launches without lengths or LSE.
         EARLY_V=(
             capability == (10, 0)
@@ -490,7 +526,63 @@ def decode(
             SPLITS=splits,
             HAS_LSE=lse is not None,
             num_warps=4,
+            **({"PDL": True, "launch_pdl": True} if early else {}),
         )
+    if fc2_hold.ENABLED:
+        fc2_hold.after_attention(query.device, rows)
+
+
+def _kf_decode(
+    query: torch.Tensor,
+    kv: tuple[torch.Tensor, torch.Tensor],
+    kv_scales: tuple[torch.Tensor, torch.Tensor],
+    positions: torch.Tensor,
+    requests: torch.Tensor,
+    block_table: torch.Tensor,
+    bmm1_scale: float,
+    bmm2_scale: float,
+    out: torch.Tensor,
+    lengths: torch.Tensor | None,
+    lse: torch.Tensor | None,
+) -> bool:
+    """Run decode's call with the KF kernel if it is enabled and takes the
+    call; return whether it ran. Counts the call's path either way."""
+    rows = query.shape[0]
+    if not _KF:
+        path_counters.count("sdsa_decode.triton.off", rows)
+        return False
+    # Outside graph capture, once per device, whatever the rows: a graph
+    # captured at any size can then take the kernel.
+    kf_sdsa.prepare(query.device)
+    if lengths is not None:
+        why = "lengths"
+    elif lse is not None:
+        why = "lse"
+    elif rows < _KF_MIN_ROWS:
+        why = "rows"
+    else:
+        if fc2_hold.ENABLED:
+            # The KF kernel has no slots kernel: a held FC2 ("ready") waits
+            # for the work before the attention. If the kernel declines, the
+            # Triton path records the mark again after its slots kernel.
+            fc2_hold.after_slots(query.device)
+        why = kf_sdsa.try_run(
+            query, kv, kv_scales, positions, requests, block_table,
+            bmm1_scale, bmm2_scale, out,
+        )
+    if why is None:
+        path_counters.count("sdsa_decode.kf", rows)
+        if fc2_hold.ENABLED:
+            fc2_hold.after_attention(query.device, rows)
+        return True
+    path_counters.count(f"sdsa_decode.triton.{why}", rows)
+    return False
+
+
+def _pdl_early() -> bool:
+    from vllm.models.nemotron_shortcut.nvidia.resid_fast import pdl_early
+
+    return pdl_early()
 
 
 def decode_config(

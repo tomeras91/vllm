@@ -202,6 +202,24 @@ class NemotronShortcutMoE(nn.Module):
         )
         assert isinstance(runner, NemotronShortcutMoERunner)
         self.experts = runner
+        # VLLM_NS_MOE_AR_MERGE: under TP, the finish runs the shared down
+        # projection into one buffer with the routed latent output and reduces
+        # both with one all-reduce (moe/ar_merge.py). Needs a shared MLP whose
+        # down projection takes a pre-quantized NVFP4 input.
+        self.ns_ar_merge = (
+            envs.VLLM_NS_MOE_AR_MERGE
+            and self.shared_experts is not None
+            and self.shared_experts._rq_relu2
+            and runner.moe_config.tp_size > 1
+            and runner.moe_config.ep_size == 1
+            and runner.moe_config.dp_size == 1
+        )
+        if self.ns_ar_merge:
+            runner.ns_merge_mlp = (self.shared_experts,)
+            logger.info_once(
+                "Nemotron Shortcut MoE: one all-reduce for the routed and shared "
+                "partial outputs (VLLM_NS_MOE_AR_MERGE)"
+            )
         # A routing simulation replaces route_logit_space; give it the same row
         # mask (it applies it only with VLLM_MOE_ROUTING_SIMULATION_SKIP_MASKED).
         if isinstance(runner.router, RoutingSimulatorRouter):
@@ -322,6 +340,14 @@ class NemotronShortcutMoE(nn.Module):
     ) -> torch.Tensor:
         """`output_template` gives the output's shape and dtype when the shared
         input is a pre-quantized activation (resid_quant.py)."""
+        if output_template is None:
+            output_template = shared_hidden_states
+        if self.ns_ar_merge:
+            down_in = self.shared_experts.down_input(shared_hidden_states)
+            if down_in is not None:
+                return self.runner.finish_staged_merged(
+                    combine, output_template, *down_in, split=False
+                )
         shared = (
             self.shared_experts(shared_hidden_states)
             if self.shared_experts is not None
@@ -341,6 +367,12 @@ class NemotronShortcutMoE(nn.Module):
         folds it into the next boundary kernel): returns (shared output, routed
         output), whose bf16 sum is the MoE output."""
         assert self.shared_experts is not None
+        if self.ns_ar_merge:
+            down_in = self.shared_experts.down_input(shared_hidden_states)
+            if down_in is not None:
+                return self.runner.finish_staged_merged(
+                    combine, output_template, *down_in, split=True
+                )
         shared = self.shared_experts(shared_hidden_states)
         return self.runner.finish_staged_split(combine, output_template, shared)
 
