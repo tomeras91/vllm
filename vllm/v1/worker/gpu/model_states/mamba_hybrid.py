@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -10,6 +11,7 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -36,6 +38,8 @@ from vllm.v1.worker.mamba_utils import (
 )
 from vllm.v1.worker.replayssm_utils import assign_replayssm_decode_planners
 from vllm.v1.worker.utils import AttentionGroup
+
+logger = init_logger(__name__)
 
 
 @dataclass
@@ -118,6 +122,10 @@ class MambaHybridModelState(DefaultModelState):
         if self.prefix_caching or self._use_replayssm_trackers:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
+        # A model-owned deferred commit of the temporal state (default off;
+        # VLLM_MAMBA_DEFERRED_COMMIT=1): hooks run after the align pre-copy and
+        # postprocess copies.
+        self._deferred_commit: Any = None
         if self.prefix_caching:
             self._mamba_state_idx_gpu = torch.zeros(
                 self.max_num_reqs, dtype=torch.int32, device=self.device
@@ -183,6 +191,39 @@ class MambaHybridModelState(DefaultModelState):
             [block_tables.block_tables[gid].gpu for gid in mamba_group_ids],
             [block_tables.input_block_tables[gid] for gid in mamba_group_ids],
         )
+        if (
+            self.prefix_caching
+            and self._deferred_commit is None
+            and os.environ.get("VLLM_MAMBA_DEFERRED_COMMIT", "0") == "1"
+        ):
+            self._deferred_commit = self._make_deferred_commit(kv_cache_config)
+
+    def _make_deferred_commit(self, kv_cache_config: KVCacheConfig) -> Any:
+        ctx = self._mamba_ctx
+        assert ctx is not None
+        make = getattr(self.model, "make_mamba_deferred_commit", None)
+        if (
+            make is None
+            or ctx.replayssm is not None
+            or self.recoverssm is not None
+            or not self.num_speculative_tokens
+        ):
+            logger.warning(
+                "VLLM_MAMBA_DEFERRED_COMMIT=1 ignored: needs MTP, no ReplaySSM "
+                "or RecoverSSM, and a model that implements it"
+            )
+            return None
+        hook = make(
+            kv_cache_config,
+            self.vllm_config.compilation_config.static_forward_context,
+            ctx.mamba_group_ids,
+            ctx.block_table_ptrs,
+            ctx.block_table_stride_req,
+            ctx.block_size,
+        )
+        if hook is not None:
+            ctx.deferred_temporal_commit = True
+        return hook
 
     def preprocess_state(
         self,
@@ -230,6 +271,14 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_src_off_gpu,
             input_batch.idx_mapping,
         )
+        if self._deferred_commit is not None:
+            self._deferred_commit.precopy(
+                input_batch.idx_mapping,
+                num_reqs,
+                self._mamba_src_col_gpu,
+                self._mamba_state_idx_gpu,
+                self._mamba_src_off_gpu,
+            )
         if replayssm is not None:
             # After the pre-copy, which also reads the null block for a missing
             # source: resetting fresh slots last wins.
@@ -442,6 +491,14 @@ class MambaHybridModelState(DefaultModelState):
                 num_computed_tokens,
                 idx_mapping,
             )
+            if self._deferred_commit is not None:
+                self._deferred_commit.postprocess(
+                    idx_mapping,
+                    num_reqs,
+                    self._mamba_ctx.num_accepted_tokens_snapshot,
+                    self._mamba_state_idx_gpu,
+                    num_computed_tokens,
+                )
 
         self._publish_replayssm_trackers(
             idx_mapping,

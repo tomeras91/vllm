@@ -20,7 +20,7 @@ row's keys are split over several programs whose partial outputs merge by
 their LSEs. Outputs are not bit-identical to trtllm-gen's over the converted
 rows: the accumulation order differs.
 
-On by default (VLLM_NS_KF_SDSA=0 turns it off): calls of at least VLLM_NS_KF_SDSA_MIN_ROWS rows
+Off by default (VLLM_NS_KF_SDSA=1 turns it on): calls of at least VLLM_NS_KF_SDSA_MIN_ROWS rows
 (default 1: every call) without lengths or LSE run the Kernel Factory kernel of
 kf_sdsa.py instead, when it takes them. The choice is made per call, so each
 CUDA graph keeps the path its capture took. VLLM_NS_PATH_COUNTERS=1 counts the path of every call
@@ -37,7 +37,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa import kf_sdsa
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
 
-_KF = os.environ.get("VLLM_NS_KF_SDSA", "1") == "1"
+_KF = os.environ.get("VLLM_NS_KF_SDSA", "0") == "1"
 _KF_MIN_ROWS = int(os.environ.get("VLLM_NS_KF_SDSA_MIN_ROWS", "1"))
 
 _LOG2E = 1.4426950408889634

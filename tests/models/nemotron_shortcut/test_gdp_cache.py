@@ -9,6 +9,7 @@ from tests.v1.core.test_prefix_caching import (
     make_request,
 )
 from vllm.config import VllmConfig
+from vllm.models.nemotron_shortcut.nvidia import gdp
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
     GDPStateManager,
     ShortcutAttentionManager,
@@ -66,6 +67,16 @@ def test_gdp_tail_edit_after_page_fills(lookback, expected):
         GDPStateManager, RequestStatus.RUNNING, 32, 1519, lookback=lookback
     )
     assert hits == expected
+
+
+@pytest.mark.parametrize(
+    "page_cap,expected", [(True, (1536, 0)), (False, (1408, 1408))]
+)
+def test_gdp_tail_edit_at_page_end(monkeypatch, page_cap, expected):
+    # The prompt ends on a page boundary, so the page cap leaves no lookback
+    # and a 96-token edit invalidates every state.
+    monkeypatch.setattr(gdp, "TAIL_PAGE_CAP", page_cap)
+    assert prompt_hits(GDPStateManager, RequestStatus.RUNNING, 32, 1537) == expected
 
 
 @pytest.mark.parametrize("prompt_len,output_len", [(1500, 0), (257, 260)])

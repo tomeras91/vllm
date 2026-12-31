@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The Kernel Factory SDSA decode path (on by default) (sdsa/kf_sdsa.py): which calls
+"""The Kernel Factory SDSA decode path (off by default) (sdsa/kf_sdsa.py): which calls
 nvfp4_native.decode hands it, the cache view it takes and its work cut (CPU);
 its outputs against the Triton kernels, run to run and in a CUDA graph (GPU,
 with the built library)."""

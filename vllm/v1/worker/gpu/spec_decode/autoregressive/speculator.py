@@ -7,6 +7,7 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
@@ -22,6 +23,18 @@ from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
+
+
+def _graph_map_rows(batch_desc: BatchExecutionDescriptor) -> int | None:
+    """With VLLM_NS_DRAFT_MAP_ROWS, the draft decode graph's padded request
+    count: its attention metadata covers block-table rows [0, num_reqs), so
+    only those rows need refreshing. None (every row) otherwise."""
+    if not envs.VLLM_NS_DRAFT_MAP_ROWS or batch_desc.num_reqs is None:
+        return None
+    from vllm.models.nemotron_shortcut.nvidia import path_counters
+
+    path_counters.count("draft_map_rows.rows", batch_desc.num_reqs)
+    return batch_desc.num_reqs
 
 
 class AutoRegressiveSpeculator(DraftModelSpeculator):
@@ -314,7 +327,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         num_speculative_steps: int,
     ) -> None:
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
-            self._map_kernel_block_tables()
+            self._map_kernel_block_tables(_graph_map_rows(batch_desc))
             assert self.decode_cudagraph_manager is not None
             self.decode_cudagraph_manager.run_fullgraph(batch_desc)
             return

@@ -806,6 +806,11 @@ class MambaSpecDecodeGPUContext:
     # Persistent all-layer ReplaySSM descriptors, populated with the cache
     # addresses on first real forward. None without ReplaySSM trackers.
     replayssm: ReplaySSMModelContext | None = None
+    # A model-owned deferred commit (VLLM_MAMBA_DEFERRED_COMMIT=1) keeps the
+    # temporal state of the running block only and materializes the states the
+    # align copies need itself: the generic copies then move conv states only
+    # (pre-copy: the running state as is; postprocess: no temporal copy).
+    deferred_temporal_commit: bool = False
 
     @classmethod
     def create(
@@ -1201,7 +1206,9 @@ class MambaSpecDecodeGPUContext:
             COPY_BLOCK_SIZE=1024,
             CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
             HAS_IDX_MAPPING=idx_mapping is not None,
-            ZERO_TEMPORAL_TOKEN_BIAS=self.replayssm is not None,
+            ZERO_TEMPORAL_TOKEN_BIAS=(
+                self.replayssm is not None or self.deferred_temporal_commit
+            ),
             TEMPORAL_TILES=_TEMPORAL_TILES,
         )
 
@@ -1257,6 +1264,8 @@ class MambaSpecDecodeGPUContext:
             CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
             HAS_IDX_MAPPING=True,
             PRECOMPUTED_NEW_COMPUTED=True,
-            SKIP_TEMPORAL_STATE_COPY=self.replayssm is not None,
+            SKIP_TEMPORAL_STATE_COPY=(
+                self.replayssm is not None or self.deferred_temporal_commit
+            ),
             TEMPORAL_TILES=_TEMPORAL_TILES,
         )

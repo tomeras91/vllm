@@ -29,9 +29,11 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.config.parallel import ParallelConfig
+from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -55,14 +57,58 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 
+from . import mtp_rows, path_counters
 from .model import (
     NemotronShortcutMoEAttentionLayer,
     ShortcutMoEAttentionLayer,
     _supports_expert_overlap,
     load_nemotron_shortcut_weights,
 )
+from .mtp_lm_head import VocabShardedGreedyHead
 from .sdsa import SdsaAttention, SdsaBuffers, SdsaConfig, allocate_sdsa_buffers
 from .sdsa.prefill import get_mtp_indexer_cache_dtype
+
+
+def _gather_cols(x: torch.Tensor) -> torch.Tensor:
+    """All-gather column shards [rows, cols] of the TP group into
+    [rows, world * cols], rank r's shard at columns [r * cols, (r + 1) * cols):
+    what ColumnParallelLinear(gather_output=True) returns. The rows go through
+    the one-shot custom all-gather when it applies, else NCCL; the bytes are the
+    same either way."""
+    world = get_tensor_model_parallel_world_size()
+    rows, cols = x.shape
+    x = x.contiguous()
+    communicator = get_tp_group().device_communicator
+    custom = getattr(communicator, "custom_all_gather", None)
+    gathered = custom(x) if custom is not None else None
+    if gathered is None:
+        path_counters.count("mtp_eh_gather.nccl", rows)
+        return communicator.all_gather(x, -1)
+    path_counters.count("mtp_eh_gather.custom", rows)
+    return gathered.view(world, rows, cols).transpose(0, 1).reshape(rows, world * cols)
+
+
+def _gather_cols_fake(x: torch.Tensor) -> torch.Tensor:
+    rows, cols = x.shape
+    return x.new_empty((rows, get_tensor_model_parallel_world_size() * cols))
+
+
+_GATHER_REGISTERED = False
+
+
+def _register_gather_op() -> None:
+    global _GATHER_REGISTERED
+    if _GATHER_REGISTERED:
+        return
+    from vllm.utils.torch_utils import direct_register_custom_op
+
+    direct_register_custom_op(
+        op_name="nemotron_shortcut_mtp_gather_cols",
+        op_func=_gather_cols,
+        mutates_args=[],
+        fake_impl=_gather_cols_fake,
+    )
+    _GATHER_REGISTERED = True
 
 
 class NemotronShortcutMTPLayer(nn.Module):
@@ -82,11 +128,18 @@ class NemotronShortcutMTPLayer(nn.Module):
         super().__init__()
         self.enorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.hnorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        # VLLM_NS_MTP_EH_GATHER: gather the column shards ourselves, over the
+        # one-shot custom all-gather (same weights, same bytes).
+        self.gather_cols = (
+            envs.VLLM_NS_MTP_EH_GATHER and get_tensor_model_parallel_world_size() > 1
+        )
+        if self.gather_cols:
+            _register_gather_op()
         self.eh_proj = ColumnParallelLinear(
             input_size=config.hidden_size * 2,
             output_size=config.hidden_size,
             bias=False,
-            gather_output=True,
+            gather_output=not self.gather_cols,
             quant_config=quant_config,
             prefix=f"{prefix}.eh_proj",
         )
@@ -124,6 +177,10 @@ class NemotronShortcutMTPLayer(nn.Module):
             [self.enorm(inputs_embeds), self.hnorm(hidden_states)], dim=-1
         )
         hidden_states, _ = self.eh_proj(fused)
+        if self.gather_cols:
+            hidden_states = torch.ops.vllm.nemotron_shortcut_mtp_gather_cols(
+                hidden_states.flatten(0, -2)
+            ).view(*hidden_states.shape[:-1], -1)
         hidden_states = self.block(hidden_states)
         return self.final_layernorm(hidden_states)
 
@@ -192,6 +249,18 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
             for module in self.layers.modules()
             if isinstance(module, SdsaAttention)
         ]
+        block = self.layers["0"].block
+        self._read_rows_dp = (
+            mtp_rows.ENABLED
+            and self._mask_unread
+            and isinstance(block, NemotronShortcutMoEAttentionLayer)
+        )
+        if self._read_rows_dp:
+            mtp_rows.wrap(block.self_attn.o_proj)
+            shared = block.moe.shared_experts
+            if shared is not None:
+                mtp_rows.wrap(shared.up_proj)
+                mtp_rows.wrap(shared.down_proj)
         if share_indices:
             if not self._sparse_attentions:
                 raise ValueError("Nemotron Shortcut MTP index sharing requires SDSA")
@@ -206,8 +275,14 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
     def set_prefill_read_rows(self, rows: torch.Tensor | None) -> None:
         """The rows of the next draft prefills' output that are read, padding
         included (None: all). Only the routed experts skip the other rows;
-        every other op, cache writes included, sees every token."""
-        self.layers["0"].block.moe.experts.set_read_rows(rows)
+        every other op, cache writes included, sees every token. With
+        VLLM_NS_MTP_READ_ROWS under DP, everything after attention skips them
+        (mtp_rows.py)."""
+        moe = self.layers["0"].block.moe
+        moe.experts.set_read_rows(rows)
+        if self._read_rows_dp:
+            mtp_rows.set_rows(rows)
+            moe.runner.set_dp_read_rows(rows)
 
     def set_skip_topk(self, skip: bool) -> None:
         for attention in self._sparse_attentions:
@@ -306,6 +381,14 @@ class NemotronShortcutMTP(
             prefix=maybe_prefix(prefix, "lm_head"),
         )
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        # Greedy drafts from a vocab-sharded head (VLLM_NS_MTP_VOCAB_SHARD=1).
+        # The speculator then calls get_top_tokens instead of compute_logits,
+        # unless it needs the draft logits (probabilistic drafts, adaptive
+        # verification) or use_local_argmax_reduction is set explicitly.
+        self._vocab_shard = VocabShardedGreedyHead.create(
+            vllm_config, self.lm_head, self.logits_processor
+        )
+        self.prefer_local_argmax_reduction = self._vocab_shard is not None
 
     @staticmethod
     def _find_quant_config(*args, **kwargs) -> QuantizationConfig | None:
@@ -349,6 +432,21 @@ class NemotronShortcutMTP(
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self._vocab_shard is None:
+            return super().get_top_tokens(hidden_states)
+        # self.lm_head is read per call: the speculator may share the
+        # target's head after construction.
+        return self._vocab_shard.top_tokens(
+            self.lm_head, self.logits_processor, hidden_states
+        )
+
+    def set_draft_rows_bound(self, rows: int | None, capturing: bool = False) -> None:
+        """Called by the speculator before each proposal and capture; see
+        VocabShardedGreedyHead.set_rows_bound."""
+        if self._vocab_shard is not None:
+            self._vocab_shard.set_rows_bound(rows, capturing)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return load_nemotron_shortcut_weights(self, weights, self.hf_to_vllm_mapper)

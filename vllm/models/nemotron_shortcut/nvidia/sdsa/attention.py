@@ -23,7 +23,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.models.nemotron_shortcut.nvidia import glue_flags as _glue
-from vllm.models.nemotron_shortcut.nvidia import path_counters
+from vllm.models.nemotron_shortcut.nvidia import mixed_overlap, path_counters
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
     ShortcutAttention,
     attention_config,
@@ -187,7 +187,9 @@ def nemotron_shortcut_sdsa_indexer(
     layer_name: LayerNameType,
     hidden_states: torch.Tensor | None = None,
 ) -> None:
-    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    name = _resolve_layer_name(layer_name)
+    mixed_overlap.launch(name)
+    layer = get_forward_context().no_compile_layers[name]
     if layer.early_q_quant:
         path_counters.count("sdsa_early_q_quant")
     if layer.skip_topk:

@@ -237,6 +237,7 @@ if TYPE_CHECKING:
     VLLM_NS_FC1_FP8_DP: bool = True
     VLLM_NS_RESID_MAXNREG: int = 0
     VLLM_NS_LMHEAD_FP8_BACKEND: str = ""
+    VLLM_NS_MTP_READ_ROWS: bool = False
     VLLM_DSV41_EXPERT_COUNTS: str = ""
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
@@ -380,6 +381,10 @@ if TYPE_CHECKING:
     VLLM_NS_MOE_AR_MERGE: bool = False
     VLLM_NS_MOE_AR_MERGE_CHECK: bool = False
     VLLM_NS_PDL_EARLY: bool = False
+    VLLM_NS_STEP_TRACE_DIR: str = ""
+    VLLM_NS_DRAFT_MAP_ROWS: bool = False
+    VLLM_NS_MTP_EH_GATHER: bool = False
+    VLLM_NS_GDP_INPROJ_VIEW: bool = False
     VLLM_PROCESS_NAME_PREFIX: str = "VLLM"
     VLLM_USE_SIMPLE_KV_OFFLOAD: bool = False
     VLLM_USE_SPINLOOP_EXT: bool = False
@@ -1856,6 +1861,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NS_FC1_FP8_DP": lambda: os.getenv("VLLM_NS_FC1_FP8_DP", "1") == "1",
     "VLLM_NS_RESID_MAXNREG": lambda: int(os.getenv("VLLM_NS_RESID_MAXNREG", "0") or 0),
     "VLLM_NS_LMHEAD_FP8_BACKEND": lambda: os.getenv("VLLM_NS_LMHEAD_FP8_BACKEND", ""),
+    # The MTP draft prefill's post-attention work on its read rows only
+    # (vllm/models/nemotron_shortcut/nvidia/mtp_rows.py); changes the traced graph.
+    "VLLM_NS_MTP_READ_ROWS": lambda: os.getenv("VLLM_NS_MTP_READ_ROWS", "0") == "1",
     # DeepSeek-V4.1 on ROCm with the AITER MegaMoE experts: a directory to write
     # each DP rank's routed-expert load into (`expert_counts_dp<rank>.npz`,
     # rewritten every 60 s and at exit), the input of the expert placement
@@ -2140,6 +2148,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Nemotron Shortcut kernels trigger their programmatic dependent launch
     # right after their own griddepcontrol.wait (scheduling only).
     "VLLM_NS_PDL_EARLY": lambda: bool(int(os.getenv("VLLM_NS_PDL_EARLY", "0"))),
+    # Diagnostic: per-step host timestamps and CUDA events at the main graph and
+    # drafter launches, one JSONL file per worker in this directory (empty: off).
+    "VLLM_NS_STEP_TRACE_DIR": lambda: os.getenv("VLLM_NS_STEP_TRACE_DIR", ""),
+    # Draft decode FULL graphs: map only the graph's request rows into the
+    # kernel block tables (the rows its attention reads) instead of every row.
+    "VLLM_NS_DRAFT_MAP_ROWS": lambda: bool(
+        int(os.getenv("VLLM_NS_DRAFT_MAP_ROWS", "0"))
+    ),
+    # Nemotron Shortcut MTP under TP: gather eh_proj's column shards with the
+    # one-shot custom all-gather (NCCL when it does not apply); same bytes.
+    "VLLM_NS_MTP_EH_GATHER": lambda: bool(
+        int(os.getenv("VLLM_NS_MTP_EH_GATHER", "0"))
+    ),
+    # Nemotron Shortcut GDP: when the NVFP4 in_proj pads its N, hand the mixer
+    # the unpadded columns as a strided view instead of a dense copy.
+    "VLLM_NS_GDP_INPROJ_VIEW": lambda: bool(
+        int(os.getenv("VLLM_NS_GDP_INPROJ_VIEW", "0"))
+    ),
     # Regex timeout for use by the vLLM tool parsing plugins.
     "VLLM_TOOL_PARSE_REGEX_TIMEOUT_SECONDS": lambda: int(
         os.getenv("VLLM_TOOL_PARSE_REGEX_TIMEOUT_SECONDS", "1")
@@ -2692,6 +2718,10 @@ def compile_factors() -> dict[str, object]:
         # Expert-load dump directory; the counting runs in eager or CUDA graph
         # regions only (DeepSeek-V4.1 on ROCm is not torch.compiled).
         "VLLM_DSV41_EXPERT_COUNTS",
+        # Diagnostic step timestamps and the draft block-table row count live in
+        # the model runner, outside the compiled model.
+        "VLLM_NS_STEP_TRACE_DIR",
+        "VLLM_NS_DRAFT_MAP_ROWS",
         "VLLM_PORT",
         "VLLM_CACHE_ROOT",
         "VLLM_STARTUP_TIMING_DIR",

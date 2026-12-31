@@ -12,9 +12,12 @@ also take that transport off the compute stream. A side stream runs the
 routing and the all-gather while the mixer runs, and the reduce-scatter while
 the caller's shared experts run; the experts stage and the finish wait for
 it. The collectives, kernels and results are those of the synchronous path.
+With VLLM_NS_MIXED_OVERLAP=2, piecewise CUDA graph forwards run the transport
+and the experts as one side-stream graph beside the mixer (mixed_overlap.py).
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING, NamedTuple, TypeVar
@@ -23,7 +26,11 @@ import torch
 
 import vllm.envs as envs
 from vllm.distributed import tensor_model_parallel_all_reduce
-from vllm.forward_context import in_piecewise_cudagraph
+from vllm.forward_context import (
+    DPMetadata,
+    get_forward_context,
+    in_piecewise_cudagraph,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
@@ -34,8 +41,11 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     _resolve_layer_name,
     get_layer_from_name,
 )
-from vllm.models.nemotron_shortcut.nvidia import fc2_hold
-from vllm.models.nemotron_shortcut.nvidia import path_counters
+from vllm.models.nemotron_shortcut.nvidia import (
+    fc2_hold,
+    mixed_overlap,
+    path_counters,
+)
 from vllm.models.nemotron_shortcut.nvidia.moe import ar_merge
 from vllm.models.nemotron_shortcut.nvidia.moe.experts import (
     DispatchedTokens,
@@ -45,6 +55,9 @@ from vllm.models.nemotron_shortcut.nvidia.moe.experts import (
     quantize_for_dispatch,
     run_experts,
 )
+from vllm.models.nemotron_shortcut.nvidia.moe.experts import (
+    side_window as _open_side_window,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     _USE_LAYERNAME,
@@ -53,6 +66,7 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+from vllm.v1.worker.workspace import forbid_shared_workspace
 
 if TYPE_CHECKING:
     from typing import Literal, TypeAlias, overload
@@ -66,6 +80,70 @@ else:
 logger = init_logger(__name__)
 
 _T = TypeVar("_T")
+
+
+@dataclass
+class _DPCompaction:
+    """A forward whose routed experts run on the read rows only, with DP.
+
+    The all-gather and reduce-scatter move each rank's `sizes` entry of rows:
+    the read rows on a rank that compacts, all its rows on one that does not.
+    """
+
+    # This rank's read rows (padding included), or None if it keeps all rows.
+    rows: torch.Tensor | None
+    # This rank's row count before compaction.
+    num_tokens: int
+    # Rows each DP rank sends to the all-gather (CPU, int32).
+    sizes: torch.Tensor
+    # The compacted rows that only pad (see `_compact_padding`).
+    is_padding: torch.Tensor | None
+
+
+def _dp_read_row_sizes(
+    num_rows: int, num_tokens_across_dp: torch.Tensor
+) -> torch.Tensor:
+    """Rows each DP rank sends when every rank passed `num_rows` read rows.
+
+    A rank compacts if it reads at most half of its rows; above that, the
+    gathers and the scatter cost more than they save. Every rank derives the
+    same sizes from the same counts, so the collectives agree."""
+    return torch.where(
+        2 * num_rows <= num_tokens_across_dp,
+        torch.full_like(num_tokens_across_dp, num_rows),
+        num_tokens_across_dp,
+    )
+
+
+def _compact_padding(rows: torch.Tensor) -> torch.Tensor:
+    """The compacted rows that only pad: every 0 after the first entry (the
+    first request's row may be 0; later requests' never are)."""
+    lane = torch.arange(rows.numel(), device=rows.device, dtype=rows.dtype)
+    return (rows == 0) & (lane > 0)
+
+
+@contextmanager
+def _compacted_forward_context(
+    compaction: "_DPCompaction | None",
+) -> Generator[None]:
+    """The forward context as the compacted rows see it: the collectives' DP
+    sizes and the padding mask that routes padding to no expert."""
+    if compaction is None:
+        yield
+        return
+    ctx = get_forward_context()
+    saved = ctx.dp_metadata, ctx.is_padding
+    ctx.dp_metadata = DPMetadata(compaction.sizes)
+    if compaction.rows is not None:
+        is_padding = compaction.is_padding
+        if saved[1] is not None and saved[1].shape[0] >= compaction.num_tokens:
+            assert is_padding is not None
+            is_padding = is_padding | saved[1].index_select(0, compaction.rows)
+        ctx.is_padding = is_padding
+    try:
+        yield
+    finally:
+        ctx.dp_metadata, ctx.is_padding = saved
 
 
 @dataclass
@@ -83,6 +161,12 @@ class _Routed:
     dispatch_pending: bool = False
     # Keep the compute stream's buffers alive until it waits for the gather.
     quantized: tuple | None = None
+    # Set when DP ranks run the routed experts on their read rows only.
+    compaction: _DPCompaction | None = None
+    # VLLM_NS_MIXED_OVERLAP=2, while a piece is captured: the mixer's split op
+    # captures the side graph, whose output it sets here.
+    side_graph: bool = False
+    side_combined: "_Combined | None" = None
 
 
 @dataclass
@@ -99,6 +183,10 @@ class _Combined:
     # VLLM_NS_MOE_AR_MERGE: the flat buffer whose head `output` is; the shared
     # experts' output goes after it, and one all-reduce reduces both.
     merged: torch.Tensor | None = None
+    # `output` holds the read rows only; the finish scatters them back.
+    compaction: _DPCompaction | None = None
+    # Written by a side graph (VLLM_NS_MIXED_OVERLAP=2): the finish waits for it.
+    side_graph: bool = False
 
 
 class StagedDispatch(NamedTuple):
@@ -116,6 +204,17 @@ class StagedDispatch(NamedTuple):
 
 # One per device, shared by all layers, so their collectives keep their order.
 _side_streams: dict[torch.device, torch.cuda.Stream] = {}
+# VLLM_NS_MIXED_OVERLAP=2: the side graphs' memory pool, one per device. Side
+# graphs run one at a time, each joined before the next layer routes, so they
+# share it; it is apart from the piecewise pool, whose graphs run beside them.
+_side_pools: dict[torch.device, tuple[int, int]] = {}
+
+
+def _side_stream(device: torch.device) -> torch.cuda.Stream:
+    side = _side_streams.get(device)
+    if side is None:
+        side = _side_streams[device] = torch.cuda.Stream(device)
+    return side
 
 
 def _launch_on_side_stream(
@@ -129,9 +228,7 @@ def _launch_on_side_stream(
     stream waits for `done`, which keeps this safe under CUDA graph capture
     (no `record_stream`).
     """
-    side = _side_streams.get(device)
-    if side is None:
-        side = _side_streams[device] = torch.cuda.Stream(device)
+    side = _side_stream(device)
     if side == current_stream():
         result = launch()
         done.record(side)
@@ -187,6 +284,11 @@ class NemotronShortcutMoERunner(MoERunner):
         self._routed: list[_Routed | None] = [None] * slots
         self._combined: list[_Combined | None] = [None] * slots
         self._read_rows: torch.Tensor | None = None
+        self._dp_read_rows: torch.Tensor | None = None
+        # VLLM_NS_MIXED_OVERLAP=2: the mixer split op that launches this
+        # layer's side graphs, and the graphs by piecewise batch descriptor.
+        self._side_mixer: str | None = None
+        self._side_graphs: dict[object, torch.cuda.CUDAGraph] = {}
 
     def set_read_rows(self, rows: torch.Tensor | None) -> None:
         """Output rows that are read, padding included (None: all). If at most
@@ -198,6 +300,36 @@ class NemotronShortcutMoERunner(MoERunner):
         if self.enable_dbo or cfg.dp_size > 1 or cfg.ep_size > 1 or cfg.pcp_size > 1:
             return
         self._read_rows = rows
+
+    def set_dp_read_rows(self, rows: torch.Tensor | None) -> None:
+        """`set_read_rows` with DP on the all-gather/reduce-scatter transport
+        (VLLM_NS_MTP_READ_ROWS, mtp_rows.py): the rows are compacted from the
+        latent fc1 to the output transform, so the collectives and the experts
+        see only them. Every DP rank must pass the same number of rows (0s
+        after its own)."""
+        self._dp_read_rows = rows
+
+    def _dp_compaction(self, num_tokens: int) -> _DPCompaction | None:
+        """This forward's compaction across DP ranks, if any rank compacts."""
+        rows = self._dp_read_rows
+        dp_metadata = get_forward_context().dp_metadata
+        # The early experts' held reduce-scatter runs after this forward's
+        # context is gone.
+        if rows is None or dp_metadata is None or self.early_experts:
+            return None
+        across = dp_metadata.num_tokens_across_dp_cpu
+        rank = self.moe_config.dp_rank
+        assert int(across[rank]) == num_tokens, (across, rank, num_tokens)
+        sizes = _dp_read_row_sizes(rows.numel(), across)
+        if torch.equal(sizes, across):
+            path_counters.count("mtp_read_rows.moe_all_dp", num_tokens)
+            return None
+        if int(sizes[rank]) == num_tokens:
+            # Another rank compacts: only the collectives' sizes change here.
+            path_counters.count("mtp_read_rows.moe_peer_dp", num_tokens)
+            return _DPCompaction(None, num_tokens, sizes, None)
+        path_counters.count("mtp_read_rows.moe_rows_dp", num_tokens)
+        return _DPCompaction(rows, num_tokens, sizes, _compact_padding(rows))
 
     def _op_layer_name(self) -> _LayerNameType:
         # Always the real name: the shared "from_forward_context" counter
@@ -217,6 +349,127 @@ class NemotronShortcutMoERunner(MoERunner):
     @cached_property
     def _combine_done(self) -> torch.cuda.Event:
         return torch.cuda.Event()
+
+    @cached_property
+    def _side_fork(self) -> torch.cuda.Event:
+        return torch.cuda.Event()
+
+    # Recorded eagerly after each side graph launch; the piece that holds the
+    # finish waits for it through an event-wait node (external: a captured
+    # wait on an event recorded outside the capture).
+    @cached_property
+    def _side_joined(self) -> torch.cuda.Event:
+        return torch.cuda.Event(external=True)
+
+    def hook_mixer(self, mixer_name: str) -> None:
+        """Launch this layer's side graphs from the split op of the mixer named
+        `mixer_name` (VLLM_NS_MIXED_OVERLAP=2): the block's first eager op
+        after `begin_staged`, which does not read the routed output."""
+        self._side_mixer = mixer_name
+        mixed_overlap.register(mixer_name, self._launch_side_graph)
+
+    def _side_graph_eligible(self, num_tokens: int) -> bool:
+        """Whether a piecewise CUDA graph forward of `num_tokens` tokens runs
+        this layer's experts as a side graph (VLLM_NS_MIXED_OVERLAP=2): the
+        layer overlaps its experts in full graphs (`early_experts`) over the
+        AG/RS transport with a quantizing dispatch, and a mixer launches it."""
+        if not (
+            mixed_overlap.ENABLED
+            and self._side_mixer is not None
+            and self.early_experts
+            and num_tokens >= mixed_overlap.MIN_TOKENS
+            and in_piecewise_cudagraph()
+            and self.overlaps_transport
+        ):
+            return False
+        kernel = self._quant_method.moe_kernel
+        assert kernel is not None
+        return _dispatch_quantizes(kernel.fused_experts)
+
+    def _launch_side_graph(self) -> bool:
+        """The mixer split op's hook: capture this layer's side graph if the
+        piece before was just captured with it, else launch the graph of this
+        batch descriptor, if any. Returns whether it launched one."""
+        if not in_piecewise_cudagraph():
+            return False
+        batch = get_forward_context().batch_descriptor
+        assert batch is not None
+        routed = self._routed[self._slot]
+        if routed is not None and routed.side_graph:
+            if batch in self._side_graphs:
+                raise RuntimeError(f"{self.layer_name}: side graph captured twice")
+            if _open_side_window:
+                raise RuntimeError(
+                    f"{self.layer_name}: side window of {_open_side_window[0]} "
+                    "still open"
+                )
+            graph, routed.side_combined = self._capture_side_graph(routed)
+            self._side_graphs[batch] = graph
+            # Creates the event, so the finish's piece captures its wait.
+            self._side_joined.record(_side_stream(routed.hidden_states.device))
+            _open_side_window.append(self.layer_name)
+            path_counters.count("moe_mixed_overlap.graph_captured", batch)
+            return False
+        graph = self._side_graphs.get(batch)
+        if graph is None:
+            if self._side_graph_eligible(batch.num_tokens):
+                raise RuntimeError(f"{self.layer_name}: no side graph for {batch}")
+            return False
+        main = current_stream()
+        side = _side_stream(main.device)
+        self._side_fork.record(main)
+        side.wait_event(self._side_fork)
+        with torch.cuda.stream(side):
+            graph.replay()
+        self._side_joined.record(side)
+        return True
+
+    def _capture_side_graph(
+        self, routed: _Routed
+    ) -> tuple[torch.cuda.CUDAGraph, "_Combined"]:
+        """Capture the all-gather of `routed`'s quantized tokens, the experts
+        and the reduce-scatter (the kernels of the piecewise path:
+        `_begin_impl`'s gather, `_run_dispatched_experts`) as one graph on
+        the side stream. `routed` keeps its inputs alive until the finish's
+        piece is captured, past the wait for the graph."""
+        kernel = self._quant_method.moe_kernel
+        assert kernel is not None and routed.quantized is not None
+        device = routed.hidden_states.device
+        pool = _side_pools.get(device)
+        if pool is None:
+            pool = _side_pools[device] = torch.cuda.graph_pool_handle()
+        graph = torch.cuda.CUDAGraph()
+        with (
+            torch.cuda.stream(_side_stream(device)),
+            self._sequence_parallel_context(),
+            forbid_shared_workspace(f"{self.layer_name} side graph"),
+        ):
+            graph.capture_begin(pool=pool)
+            try:
+                tokens = gather_dispatch(
+                    kernel,
+                    routed.hidden_states,
+                    routed.quantized,
+                    routed.topk_weights,
+                    routed.topk_ids,
+                )
+                # Keep the PDL expert kernel from starting before NCCL finishes.
+                tokens.topk_ids.new_full((1,), 1)
+                fused_output = run_experts(
+                    kernel, self.routed_experts, tokens, self.routed_experts.activation
+                )
+                output = fused_output.new_empty(tokens.output_shape)
+                combine_tokens(kernel, tokens, fused_output, output)
+            finally:
+                graph.capture_end()
+        combined = _Combined(
+            output,
+            routed.pre_transform_trunc_size,
+            routed.post_transform_trunc_size,
+            dispatch_inputs=(routed,),
+            side_graph=True,
+        )
+        return graph, combined
 
     @property
     def overlaps_transport(self) -> bool:
@@ -480,6 +733,7 @@ class NemotronShortcutMoERunner(MoERunner):
                 and not in_piecewise_cudagraph()
             )
             quantizing = _dispatch_quantizes(kernel.fused_experts)
+            compaction = self._dp_compaction(hidden_states.shape[0])
             if fc1_input_fp8 is not None:
                 # The FP8 routed read (VLLM_NS_FC1_FP8_DP) needs the
                 # synchronous route: only the quantizing dispatch below routes
@@ -490,6 +744,13 @@ class NemotronShortcutMoERunner(MoERunner):
                 )
                 if not quantizing:
                     fc1_input_fp8 = None
+            # A side graph's collectives take the full DP sizes: never compact.
+            side_graph = (
+                quantizing
+                and compaction is None
+                and _capturing_graph_piece()
+                and self._side_graph_eligible(hidden_states.shape[0])
+            )
             if quantizing:
                 # With the entire NVFP4 dispatch on the side stream, CUDA
                 # graph capture hit an illegal memory access. Keep routing
@@ -499,24 +760,31 @@ class NemotronShortcutMoERunner(MoERunner):
                     router_logits,
                     dispatch=False,
                     fc1_input_fp8=fc1_input_fp8,
+                    compaction=compaction,
                 )
                 quantized = quantize_for_dispatch(kernel, routed.hidden_states)
-
-                def gather() -> DispatchedTokens:
-                    # The DP chunk sizes the collective takes.
-                    with self._sequence_parallel_context():
-                        return gather_dispatch(
-                            kernel,
-                            routed.hidden_states,
-                            quantized,
-                            routed.topk_weights,
-                            routed.topk_ids,
-                        )
-
-                routed.tokens = _launch_on_side_stream(
-                    hidden_states.device, self._dispatch_done, gather
-                )
                 routed.quantized = quantized
+                # Else the mixer's split op captures the rest (_launch_side_graph).
+                routed.side_graph = side_graph
+                if not side_graph:
+
+                    def gather() -> DispatchedTokens:
+                        # The DP chunk sizes the collective takes.
+                        with (
+                            _compacted_forward_context(compaction),
+                            self._sequence_parallel_context(),
+                        ):
+                            return gather_dispatch(
+                                kernel,
+                                routed.hidden_states,
+                                quantized,
+                                routed.topk_weights,
+                                routed.topk_ids,
+                            )
+
+                    routed.tokens = _launch_on_side_stream(
+                        hidden_states.device, self._dispatch_done, gather
+                    )
             else:
                 if early:
                     # Inductor can reuse both inputs before the combine joins.
@@ -525,7 +793,9 @@ class NemotronShortcutMoERunner(MoERunner):
                 routed = _launch_on_side_stream(
                     hidden_states.device,
                     self._dispatch_done,
-                    lambda: self._route(hidden_states, router_logits, dispatch=True),
+                    lambda: self._route(
+                        hidden_states, router_logits, True, compaction=compaction
+                    ),
                 )
             if early:
                 assert routed.tokens is not None
@@ -540,7 +810,7 @@ class NemotronShortcutMoERunner(MoERunner):
                 routed.tokens = None
                 combined.dispatch_inputs = (routed, hidden_states, router_logits)
                 self._combined[slot] = combined
-            else:
+            elif not side_graph:
                 routed.dispatch_pending = True
         else:
             routed = self._route(
@@ -582,7 +852,15 @@ class NemotronShortcutMoERunner(MoERunner):
         router_logits: torch.Tensor,
         dispatch: bool,
         fc1_input_fp8: torch.Tensor | None = None,
+        compaction: _DPCompaction | None = None,
     ) -> _Routed:
+        if compaction is not None and compaction.rows is not None:
+            # From the latent fc1 on, the read rows only.
+            rows = compaction.rows
+            hidden_states = hidden_states.index_select(0, rows)
+            router_logits = router_logits.index_select(0, rows)
+            if fc1_input_fp8 is not None:
+                fc1_input_fp8 = fc1_input_fp8.index_select(0, rows)
         block_input = hidden_states
         if fc1_input_fp8 is None:
             hidden_states, _ = self.apply_routed_input_transform(hidden_states)
@@ -595,7 +873,10 @@ class NemotronShortcutMoERunner(MoERunner):
             block_input, hidden_states
         )
         self.routed_experts._ensure_moe_quant_config_init()
-        with self._sequence_parallel_context():
+        with (
+            _compacted_forward_context(compaction),
+            self._sequence_parallel_context(),
+        ):
             hidden_states, router_logits, hidden_states_scale = self._maybe_dispatch(
                 hidden_states, router_logits
             )
@@ -614,7 +895,13 @@ class NemotronShortcutMoERunner(MoERunner):
                     kernel, self.routed_experts, hidden_states, topk_weights, topk_ids
                 )
         return _Routed(
-            hidden_states, topk_weights, topk_ids, pre_trunc, post_trunc, tokens
+            hidden_states,
+            topk_weights,
+            topk_ids,
+            pre_trunc,
+            post_trunc,
+            tokens,
+            compaction=compaction,
         )
 
     def _receive_impl(self) -> None:
@@ -635,11 +922,25 @@ class NemotronShortcutMoERunner(MoERunner):
             if self.hold_fc2:
                 fc2_hold.flush(dependency.device)
             return torch.empty_like(dependency)
-        with self._sequence_parallel_context():
+        if routed.side_graph:
+            if routed.side_combined is None:
+                raise RuntimeError(
+                    f"{self.layer_name}: no side graph captured (mixer split op "
+                    f"{self._side_mixer} did not run)"
+                )
+            # The combined output holds `routed` until the finish: no cycle.
+            self._combined[slot], routed.side_combined = routed.side_combined, None
+            return torch.empty_like(dependency)
+        # The reduce-scatter's sizes are those of the all-gather.
+        with (
+            _compacted_forward_context(routed.compaction),
+            self._sequence_parallel_context(),
+        ):
             if routed.tokens is None:
                 combined = self._run_experts(routed)
             else:
                 combined = self._run_dispatched_experts(routed, routed.tokens)
+        combined.compaction = routed.compaction
         self._combined[slot] = combined
         return torch.empty_like(dependency)
 
@@ -778,6 +1079,10 @@ class NemotronShortcutMoERunner(MoERunner):
         self._combined[slot] = None
         if combined.fused_output is not None:
             current_stream().wait_event(self._combine_done)
+        if combined.side_graph:
+            # After the shared experts, which the side graph overlaps too.
+            current_stream().wait_event(self._side_joined)
+            _open_side_window.remove(self.layer_name)
         if shared_q is not None:
             # The shared down projection runs here; merged all-reduce or stock.
             output = combined.output
@@ -802,6 +1107,10 @@ class NemotronShortcutMoERunner(MoERunner):
             shared_output, output
         )
         output = self.apply_routed_output_transform(output)
+        compaction = combined.compaction
+        if compaction is not None and compaction.rows is not None:
+            # After the output transform: unread rows get no routed output.
+            output = _scatter_rows(output, compaction.rows, compaction.num_tokens)
         if split:
             # Both parts are final (no all-reduce of their sum follows); the
             # caller adds them.

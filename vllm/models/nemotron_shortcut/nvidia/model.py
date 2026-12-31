@@ -610,6 +610,8 @@ class ShortcutMoEAttentionLayer(ShortcutMoELayer):
             and getattr(self.self_attn.attn.core.impl, "nvfp4_native", False)
         )
         self.moe.runner.hold_fc2 = self.moe.runner.early_experts and fc2_hold.ENABLED
+        if isinstance(self.self_attn, NemotronShortcutSparseAttention):
+            self.moe.runner.hook_mixer(self.self_attn.attn.layer_name)
 
     def mixer_projections(
         self, hidden_states: torch.Tensor
@@ -683,6 +685,7 @@ class ShortcutMoEGDPLayer(ShortcutMoELayer):
             config, model_config, cache_config, quant_config, prefix=f"{prefix}.mixer"
         )
         self.moe.runner.early_experts = _supports_expert_overlap(parallel_config)
+        self.moe.runner.hook_mixer(self.mixer.prefix)
 
     def mixer_projections(
         self, hidden_states: torch.Tensor
@@ -1019,6 +1022,35 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SupportsEagle
     @classmethod
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
+
+    def make_mamba_deferred_commit(
+        self,
+        kv_cache_config,
+        forward_context: dict,
+        mamba_group_ids: list[int],
+        block_table_ptrs: torch.Tensor,
+        block_table_stride: int,
+        block_size: int,
+    ):
+        """The GDP replay contract's prefix-cache hooks (gdp_replay.py), for
+        a model runner with VLLM_MAMBA_DEFERRED_COMMIT=1; None where it does
+        not apply (then every GDP layer keeps the snapshot verify)."""
+        from vllm.models.nemotron_shortcut.nvidia import gdp_replay
+        from vllm.models.nemotron_shortcut.nvidia.gdp import NemotronShortcutGDPMixer
+
+        layers, groups = [], []
+        for group, group_id in enumerate(mamba_group_ids):
+            for name in kv_cache_config.kv_cache_groups[group_id].layer_names:
+                layer = forward_context[name]
+                if not isinstance(layer, NemotronShortcutGDPMixer):
+                    return None
+                layers.append(layer)
+                groups.append(group)
+        if not layers:
+            return None
+        return gdp_replay.install(
+            layers, groups, block_table_ptrs, block_table_stride, block_size
+        )
 
     @classmethod
     def get_packed_hybrid_block_size(

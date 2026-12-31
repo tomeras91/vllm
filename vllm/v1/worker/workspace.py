@@ -36,6 +36,21 @@ _VIEW_ALIGNMENT = 256
 # Global workspace manager instance
 _manager: "WorkspaceManager | None" = None
 _workspace_lane: ContextVar[int] = ContextVar("vllm_workspace_lane", default=0)
+# Non-empty while work is queued on a stream that runs beside the compute
+# stream (see `forbid_shared_workspace`): handing out a shared workspace view
+# then would let the compute stream's next user of that view race it.
+_shared_workspace_forbidden: list[str] = []
+
+
+@contextmanager
+def forbid_shared_workspace(reason: str) -> Generator[None]:
+    """Refuse shared workspace views (`get_simultaneous`, `get_retained`) inside
+    this context, e.g. while launching work on a side stream."""
+    _shared_workspace_forbidden.append(reason)
+    try:
+        yield
+    finally:
+        _shared_workspace_forbidden.pop()
 
 
 @contextmanager
@@ -276,6 +291,11 @@ class WorkspaceManager:
             The current workspace tensor.
 
         """
+        if _shared_workspace_forbidden:
+            raise RuntimeError(
+                "shared workspace requested while it is forbidden: "
+                f"{_shared_workspace_forbidden[-1]}"
+            )
         if workspace_id is None:
             workspace_id = self._get_workspace_id()
         current_workspace = self._current_workspaces[workspace_id]

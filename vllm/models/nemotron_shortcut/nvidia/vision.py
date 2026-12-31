@@ -1360,6 +1360,10 @@ class NemotronShortcutForConditionalGeneration(
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.language_model.compute_logits_local(hidden_states)
 
+    def make_mamba_deferred_commit(self, *args, **kwargs):
+        """The GDP replay contract's hooks live with the language model."""
+        return self.language_model.make_mamba_deferred_commit(*args, **kwargs)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # The loader hands the language model its weights in runs, so check the
         # SDSA indexer once, over the whole load.

@@ -76,6 +76,17 @@ from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
+# The MoE layer whose side window is open (runner.py, VLLM_NS_MIXED_OVERLAP):
+# its experts are queued on the side stream, so any other experts call would
+# share their per-device workspace and collectives out of order.
+side_window: list[str] = []
+
+
+def _check_no_side_window() -> None:
+    if side_window:
+        raise RuntimeError(f"MoE experts called in the side window of {side_window[0]}")
+
+
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
         SharedExperts,
@@ -190,6 +201,7 @@ def run_experts(
     activation: MoEActivation,
 ) -> torch.Tensor:
     """The experts' output for the dispatched tokens, before the combine."""
+    _check_no_side_window()
     experts = kernel.fused_experts
     assert isinstance(experts, mk.FusedMoEExpertsModular)
     a1q, dtype = tokens.hidden_states, tokens.output_dtype
@@ -273,6 +285,7 @@ def apply_moe_kernel(
     Triton experts) keep it here, so the runner reduces EP and TP partial sums
     before anything rounds them.
     """
+    _check_no_side_window()
     experts = kernel.fused_experts
     assert isinstance(experts, mk.FusedMoEExpertsModular)
     if experts.workspace_dtype(x.dtype) == x.dtype:

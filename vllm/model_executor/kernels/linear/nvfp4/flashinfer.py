@@ -169,10 +169,17 @@ class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
             backend="cute-dsl",
         )
 
-        out = slice_nvfp4_output(out, output_size)
+        # Layers whose consumers take row strides opt in to the padded rows
+        # (`nvfp4_strided_output`); 2-D only: the slice then has the output shape.
+        strided = (
+            getattr(layer, "nvfp4_strided_output", False) and len(qa.orig_shape) == 2
+        )
+        out = slice_nvfp4_output(out, output_size, strided)
 
         if bias is not None:
             out = out + bias
+        elif strided:
+            return out  # already [rows, output_size]
         return out.view(*qa.orig_shape[:-1], output_size)
 
 

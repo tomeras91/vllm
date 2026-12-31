@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Sequence
 from math import lcm
@@ -175,6 +176,13 @@ def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
     # writes the baseline's per-draft-token state slots.
     if vllm_config.cache_config.use_replayssm:
         return 0
+    # Likewise Nemotron Shortcut's GDP replay contract with its rings in a
+    # model-owned pool (opt-in).
+    if os.environ.get("VLLM_NS_GDP_RING_POOL", "0") == "1":
+        from vllm.models.nemotron_shortcut.nvidia import gdp_replay
+
+        if gdp_replay.ring_pool_applies(vllm_config):
+            return 0
     return vllm_config.num_spec_tokens_for_verification
 
 

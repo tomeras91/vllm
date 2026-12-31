@@ -180,6 +180,9 @@ def test_ragged_verify_runs_without_sync_and_in_a_graph(drafts):
     device = mixer.A_log.device
     torch.manual_seed(5)
     width, batch = 4, len(drafts)
+    # The verify window is num_spec + 1 (the model's MTP width), not the
+    # state table's width; the test config has no speculative config.
+    mixer.num_spec = width - 1
     lens = [d + 1 for d in drafts]
     tokens, slots = sum(lens), batch * width + 1
     conv_len = mixer.conv_kernel_size - 1 + width - 1
@@ -746,3 +749,64 @@ def test_split_prefill_matches_two_passes(lengths, offsets, phase_ordered):
         assert torch.equal(actual_ssm, expected_ssm)
     # The conv windows are copies of the input on either path.
     assert torch.equal(actual_conv, expected_conv)
+
+
+@pytest.mark.parametrize("pad", [0, 24])
+@pytest.mark.parametrize("drafts", [(4,), (3, 1)])
+def test_spec_branch_reads_projection_rows_at_any_stride(drafts, pad):
+    """The verify gives the same bits when vkq, b and a are views of the
+    projection's rows at the padded GEMM width (VLLM_NS_GDP_INPROJ_VIEW) as
+    when they are views of a dense copy of the unpadded rows (the default)."""
+    mixer = _mixer(4).to(torch.bfloat16)
+    device = mixer.A_log.device
+    torch.manual_seed(11)
+    width, batch = 5, len(drafts)
+    mixer.num_spec = width - 1  # the verify window is num_spec + 1
+    lens = [d + 1 for d in drafts]
+    tokens, slots = sum(lens), batch * width + 1
+    widths = [
+        mixer.value_dim,
+        mixer.conv_dim,
+        mixer.num_householder * mixer.num_heads,
+        mixer.num_heads,
+    ]
+    total = sum(widths)
+    gemm_out = torch.randn(tokens, total + pad, device=device).bfloat16()
+    dense = gemm_out[:, :total].contiguous()
+    strided = gemm_out[:, :total]
+    conv_len = mixer.conv_kernel_size - 1 + width - 1
+    conv0 = torch.randn(slots, conv_len, mixer.conv_dim, device=device).bfloat16()
+    if is_conv_state_dim_first():
+        conv0 = conv0.transpose(-1, -2).contiguous()
+    ssm0 = torch.randn(slots, mixer.num_heads, VALUE, KEY, device=device) * 0.1
+    metadata = GDNAttentionMetadata(
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=batch,
+        num_spec_decode_tokens=tokens,
+        num_actual_tokens=tokens,
+        spec_query_start_loc=torch.tensor([0, *lens], device=device)
+        .cumsum(0)
+        .to(torch.int32),
+        spec_state_indices_tensor=torch.arange(
+            1, slots, device=device, dtype=torch.int32
+        ).view(batch, width),
+        num_accepted_tokens=torch.ones(batch, device=device, dtype=torch.int32),
+    )
+    weights = mixer.conv1d.weight.view(mixer.conv1d.weight.size(0), -1)
+
+    def run(rows: torch.Tensor):
+        rows = rows.clone() if rows.is_contiguous() else rows
+        _, vkq, b, a = rows.split(widths, dim=-1)
+        conv, ssm = conv0.clone(), ssm0.clone()
+        conv_view = conv if is_conv_state_dim_first() else conv.transpose(-1, -2)
+        out = mixer._spec_branch(metadata, vkq, b, a, weights, conv_view, ssm)
+        return out.clone(), conv, ssm
+
+    expected = run(dense)
+    actual = run(strided)
+    assert strided.stride(0) == total + pad
+    for x, y in zip(actual, expected):
+        assert torch.equal(x.view(torch.uint8), y.view(torch.uint8))

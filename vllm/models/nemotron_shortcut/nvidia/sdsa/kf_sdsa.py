@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SDSA decode from the NVFP4 cache with a Kernel Factory CAKE kernel, exported to CUDA (candidate_v24 by default;
-candidate_v18, the same attention with a slower combine for few rows, with VLLM_NS_KF_SDSA_LIB=kf/build/kf_sdsa_v18.so).
+"""SDSA decode from the NVFP4 cache with a Kernel Factory CAKE kernel, exported to CUDA (v24fix by default: candidate_v24
+with dead top-k slots masked in P.V; see Dead slots below). candidate_v24 (VLLM_NS_KF_SDSA_LIB=kf/build/kf_sdsa_v24.so)
+and candidate_v18 (the same attention with a slower combine for few rows, kf/build/kf_sdsa_v18.so) are kept for
+comparison only: both are wrong when the memory a dead slot maps to holds NaN bytes.
 
-On by default: `nvfp4_native.decode` calls `try_run` unless VLLM_NS_KF_SDSA=0, when the call has at least
+Off by default: `nvfp4_native.decode` calls `try_run` with VLLM_NS_KF_SDSA=1, when the call has at least
 VLLM_NS_KF_SDSA_MIN_ROWS rows (default 1: every call; v18 needs about 20 to beat the Triton kernels) and no
 `lengths` / `lse`. The choice is made per call in Python, so each CUDA graph keeps the path its capture took.
 
@@ -16,13 +18,18 @@ The kernel library is not part of this tree: build it separately and set VLLM_NS
 Kernels (`kf/`): per candidate its CAKE source (`<vNN>/cake/`), the generated device code and launch facts
 (`<vNN>/sdsa_kf_device.cuh`, `<vNN>/launch.json`, written by `kf/sdsa_export.py`), the host launcher `kf/main.cu` and
 `kf/build.sh` (nvcc >= 13.4, sm_103a) -> `kf/build/kf_sdsa_<vNN>.so`, loaded with ctypes from VLLM_NS_KF_SDSA_LIB
-(default `kf/build/kf_sdsa_v24.so`). Two launches on the current stream: a persistent stream-K attention kernel (the
+(default `kf/build/kf_sdsa_v24fix.so`). Two launches on the current stream: a persistent stream-K attention kernel (the
 R x 16 key tiles cut into one balanced range per SM) and a combine kernel for the rows a range boundary cuts (v24: a
 programmatic dependent launch, and a wide combine for short ranges). Deterministic: the cut depends on R only. The partials workspace is one per device, sized for one CTA per SM: SDSA decode calls on
 a device must not overlap (the engine runs its SDSA layers one after another on one stream).
 
 Numerics: as the Triton kernels (FP8 E4M3 Q.K and P.V with FP32 accumulation, P = RN_E4M3(448 p), FP32 online
 softmax), in a different accumulation order: outputs are not bit-identical to the Triton path's.
+
+Dead slots: a -1 position is loaded from cache slot 0 (the null page), whose bytes are arbitrary (unused cache memory,
+NaN E4M3 block scales included). Its score is replaced by -inf (a select), so P = 0; v24fix also decodes its V from a
+zero block scale (a select), since 0 x NaN in P.V would be NaN. v24 and v18 decode it as stored: correct only when that
+memory is finite. Tests fill all memory outside live positions with 0xFF (test_kf_sdsa_unused_memory.py).
 """
 
 import ctypes
@@ -46,7 +53,7 @@ ARCH = (10, 3)  # kf/build.sh builds for sm_103a only
 
 def lib_path() -> str:
     return os.environ.get("VLLM_NS_KF_SDSA_LIB") or os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "kf", "build", "kf_sdsa_v24.so"
+        os.path.dirname(os.path.abspath(__file__)), "kf", "build", "kf_sdsa_v24fix.so"
     )
 
 

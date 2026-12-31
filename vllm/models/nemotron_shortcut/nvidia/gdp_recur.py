@@ -45,7 +45,9 @@ HEAD_K = 128
 HEAD_V = 64
 NUM_HOUSEHOLDER = 3
 
-_CUDA_SRC = r"""
+# Shared with gdp_replay.py's kernels: their per-token arithmetic is these
+# helpers, op for op.
+CUDA_HEADER = r"""
 typedef unsigned short u16;
 typedef unsigned int u32;
 typedef unsigned long long u64;
@@ -103,6 +105,9 @@ __device__ __forceinline__ float2 fmul2(float2 a, float2 b) {
 #define GDP_LAUNCH_BOUNDS __launch_bounds__(THREADS)
 #endif
 
+"""
+
+_CUDA_SRC = CUDA_HEADER + r"""
 // One CTA = ROWS_PER_CTA state rows of one (batch row, head); LANES lanes per
 // row, lane u owns columns u*4 + 4*LANES*c + {0..3} (c < NCH) of RPL rows. Per
 // row the op sequence is CAKE's lane-owns-rows body with the same lane width:

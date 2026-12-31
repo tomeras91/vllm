@@ -12,6 +12,7 @@ gdp_recur.py instead.
 
 import functools
 import importlib
+import os
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
@@ -23,6 +24,7 @@ from torch import nn
 from transformers import PreTrainedConfig
 from typing_extensions import override
 
+import vllm.envs as envs
 from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
 from vllm.config.cache import MambaDType, MambaSSMDType
 from vllm.config.model import ModelDType
@@ -64,8 +66,11 @@ from vllm.models.nemotron_shortcut.nvidia import (
     gdp_pdl,
     gdp_prefill_fast,
     gdp_recur,
+    gdp_replay,
+    gdp_replay_kf,
     gdp_series,
     gdp_splitgather,
+    mixed_overlap,
     mixfork,
     path_counters,
     resid_quant,
@@ -540,10 +545,22 @@ def prompt_lookback(config: VllmConfig) -> int:
     return tokens
 
 
-def tail_checkpoint(exact: int, page_size: int, unit: int, lookback: int) -> int:
-    """Leave room for edits without replaying past the last full page."""
-    full = round_down(exact, page_size)
-    return max(full, round_down(exact - lookback, unit))
+# Restore #79072's cap of the tail checkpoint at the last full page.
+TAIL_PAGE_CAP = os.environ.get("VLLM_NS_GDP_TAIL_PAGE_CAP", "0") == "1"
+
+
+def tail_checkpoints(
+    exact: int, page_size: int, unit: int, lookback: int
+) -> tuple[int, ...]:
+    """Checkpoint positions that leave room for tail edits, preferred first.
+
+    The full lookback, then the same position capped at the last full page
+    for a final chunk that starts past the full lookback. The cap alone leaves
+    only `exact % page_size` tokens of lookback.
+    """
+    tail = round_down(exact - lookback, unit)
+    capped = max(round_down(exact, page_size), tail)
+    return (capped,) if TAIL_PAGE_CAP or tail <= 0 or tail == capped else (tail, capped)
 
 
 class GDPStateManager(MambaManager):
@@ -583,16 +600,22 @@ class GDPStateManager(MambaManager):
             return exact
         params = cast(GDPStateManager.Params, self.manager_config.params)
         unit = self.block_pool.hash_block_size
-        position = tail_checkpoint(
+        full = round_down(exact, self.block_size)
+        for position in tail_checkpoints(
             exact, self.block_size, unit, params.tail_lookback_tokens
-        )
-        if is_mamba_prefill_checkpoint_valid(
-            query_start, query_end, position, unit, self.prefill_checkpoint_alignment
         ):
-            path_counters.count(
-                "gdp_ckpt." + ("tail" if position != exact else "exact")
-            )
-            return position
+            if is_mamba_prefill_checkpoint_valid(
+                query_start,
+                query_end,
+                position,
+                unit,
+                self.prefill_checkpoint_alignment,
+            ):
+                kind = "exact" if position == exact else "tail"
+                path_counters.count(
+                    f"gdp_ckpt.{kind}" + ("_past_page" if position < full else "")
+                )
+                return position
         path_counters.count("gdp_ckpt.exact")
         return exact
 
@@ -666,12 +689,12 @@ class GDPStateManager(MambaManager):
         # prefix we resumed from if the edit invalidates both newer states.
         full = round_down(replay, self.block_size)
         params = cast(GDPStateManager.Params, self.manager_config.params)
-        tail = tail_checkpoint(
+        tails = tail_checkpoints(
             replay, self.block_size, unit, params.tail_lookback_tokens
         )
         hit = self._req_hit.get(request.request_id)
         keys = [hit] if params.tail_lookback_tokens and hit is not None else []
-        for boundary in (full, tail, replay):
+        for boundary in (full, *tails, replay):
             idx = boundary // unit - 1
             if 0 <= idx < len(request.block_hashes):
                 keys.append(request.block_hashes[idx])
@@ -748,7 +771,7 @@ class ShortcutAttentionManager(FullAttentionManager):
         positions = [self._resume_tokens.get(req_id, 0)]
         if num_tokens >= exact:
             positions.extend(
-                (exact, tail_checkpoint(exact, self.block_size, unit, self.lookback))
+                (exact, *tail_checkpoints(exact, self.block_size, unit, self.lookback))
             )
         blocks = self.req_to_blocks[req_id]
         for position in positions:
@@ -853,6 +876,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             quant_config=quant_config,
             prefix=f"{prefix}.in_proj",
         )
+        # The mixer reads the projection through views and its kernels take row
+        # strides, so an NVFP4 GEMM that pads N needs no dense copy of its rows.
+        self.in_proj.nvfp4_strided_output = envs.VLLM_NS_GDP_INPROJ_VIEW
         self.conv1d = nn.Conv1d(
             self.conv_dim,
             self.conv_dim,
@@ -922,6 +948,25 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             # a CUDA graph capture. A build error raises.
             device = torch.device("cuda", torch.accelerator.current_device_index())
             gdp_recur.precompile(self.num_spec + 1, device)
+        # The replay contract's rings in a model-owned pool, a row per request
+        # slot (VLLM_NS_GDP_RING_POOL=1): the state groups then reserve no
+        # speculative blocks (gdp_replay.py).
+        self.ring_pool: torch.Tensor | None = None
+        if gdp_replay.ring_pool_applies(vllm_config):
+            if not self._recurrence:
+                raise RuntimeError(
+                    f"{gdp_replay.RING_POOL_FLAG}=1 needs the CUDA GDP verify"
+                )
+            self.ring_pool = gdp_replay.alloc_ring_pool(
+                vllm_config.scheduler_config.max_num_seqs,
+                self.num_spec,
+                self.num_heads,
+                device,
+            )
+        # Set by gdp_replay.install when the model runner runs the replay
+        # contract's prefix-cache hooks (VLLM_MAMBA_DEFERRED_COMMIT=1): the
+        # verify then keeps one state per request (gdp_replay.py).
+        self.gdp_replay: gdp_replay.GdpReplay | None = None
         # With prefix caching, the prefill checkpoint is exported from inside
         # the chunk that reaches it by running the recurrence in two calls cut
         # there (GdpCheckpointSplit), so the scheduler need not stop the
@@ -1121,6 +1166,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             core_out.zero_()
             return
         attn_metadata = metadata
+        if getattr(self.in_proj, "nvfp4_strided_output", False):
+            # The row stride the projection handed over: the padded GEMM width
+            # when the strided view was taken, the projection's width otherwise.
+            path_counters.count(f"gdp_inproj_view.s{mixed_vkq.stride(0)}")
 
         num_actual_tokens = attn_metadata.num_actual_tokens
         if core_out.size(0) > num_actual_tokens:
@@ -1366,7 +1415,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         spec_indices = attn_metadata.spec_state_indices_tensor
         assert spec_indices is not None
         batch = attn_metadata.num_spec_decodes
-        width = spec_indices.size(-1)
+        # Not spec_indices.size(-1): with a ring pool a request holds one state
+        # slot, not one per window token.
+        width = self.num_spec + 1
         mixed_vkq = self._spec_conv(
             attn_metadata, mixed_vkq, conv_weights, conv_state, batch, width
         )
@@ -1378,6 +1429,17 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 _pad_spec_window(t, dst, batch * width) for t in (mixed_vkq, b, a)
             )
         value, key, query = self._split_heads(mixed_vkq, l2norm_qk=False)
+        if self.gdp_replay is not None:
+            return self._spec_replay(
+                attn_metadata, batch, width, dst, value, key, query, a, b, ssm_state, out
+            )
+        if self.ring_pool is not None:
+            # No speculative state blocks to snapshot into.
+            raise RuntimeError(
+                f"{gdp_replay.RING_POOL_FLAG}=1 but the replay contract is not "
+                "installed (it needs VLLM_MAMBA_DEFERRED_COMMIT=1 hooks)"
+            )
+        path_counters.count("gdp_verify.snapshot", (batch, width))
         if self._recurrence:
             logger.info_once(
                 "GDP MTP verify: CUDA recurrence kernel, a state per window token"
@@ -1411,16 +1473,100 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         core_out = core_out.reshape(batch * width, self.num_heads, self.head_dim)
         return core_out if dst is None else core_out.index_select(0, dst)
 
+    def _spec_replay(
+        self,
+        attn_metadata: GDNAttentionMetadata,
+        batch: int,
+        width: int,
+        dst: torch.Tensor | None,
+        value: torch.Tensor,
+        key: torch.Tensor,
+        query: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        ssm_state: torch.Tensor,
+        out: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """The verify under the replay contract (gdp_replay.py): read the
+        running slot s_0, replay the previous window's accepted drafts from
+        the ring in the last speculative slot, write the state after this
+        window's first token back to s_0 and this window's drafts to the ring.
+        Outputs and states are bit-identical to the snapshot verify's."""
+        path_counters.count("gdp_verify.replay", (batch, width))
+        s0, ring, accepted = self._replay_slot_tables(attn_metadata, batch)
+        output = (
+            out.view(batch, width, self.num_heads, self.head_dim)
+            if out is not None and dst is None
+            else torch.zeros(
+                (batch, width, self.num_heads, self.head_dim),
+                dtype=query.dtype,
+                device=query.device,
+            )
+        )
+        # Through the kernel-problem hooks (gdp_replay_kf.py; off by default).
+        gdp_replay_kf.call(
+            q=query.reshape(batch, width, self.num_groups, self.key_head_dim),
+            k=key.reshape(
+                batch, width, self.num_householder, self.num_groups, self.key_head_dim
+            ),
+            v=value.reshape(
+                batch, width, self.num_householder, self.num_heads, self.head_dim
+            ),
+            a=a.reshape(batch, width, self.num_heads),
+            b=b.reshape(batch, width, self.num_householder, self.num_heads),
+            A_log=self.A_log.float(),
+            dt_bias=self.dt_bias.float(),
+            state=ssm_state,
+            s0=s0,
+            ring=ring,
+            num_accepted=accepted,
+            out=output,
+            ring_pool=self.ring_pool,
+        )
+        core_out = output.reshape(batch * width, self.num_heads, self.head_dim)
+        return core_out if dst is None else core_out.index_select(0, dst)
+
+    def _replay_slot_tables(
+        self, attn_metadata: GDNAttentionMetadata, batch: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(s0, ring, num_accepted), int32 [batch]: each row's running slot,
+        its ring's row (the last speculative slot, -1 for vLLM's null block; or,
+        with a ring pool, its request slot) and the previous window's accepted
+        count. Built by the first GDP layer of a step (and again by a graph
+        capture)."""
+        spec_indices = attn_metadata.spec_state_indices_tensor
+        num_accepted = attn_metadata.num_accepted_tokens
+        assert spec_indices is not None and num_accepted is not None
+        cache_key = (batch, torch.cuda.is_current_stream_capturing())
+        cached = getattr(attn_metadata, "_gdp_replay_slots", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+        width = spec_indices.size(-1)
+        pooled = self.ring_pool is not None
+        cols = spec_indices[:batch, :1] if pooled else spec_indices[:batch, 0::width - 1]
+        ends = cols.to(torch.int32)
+        ends = ends.masked_fill(ends == NULL_BLOCK_ID, -1)
+        accepted = num_accepted[:batch].to(torch.int32)
+        ring = (
+            self.gdp_replay.spec_rows(attn_metadata, batch)
+            if pooled
+            else ends[:, 1].contiguous()
+        )
+        tables = (ends[:, 0].contiguous(), ring, accepted)
+        attn_metadata._gdp_replay_slots = (cache_key, tables)  # type: ignore[attr-defined]
+        return tables
+
     def _spec_slot_tables(
         self,
         attn_metadata: GDNAttentionMetadata,
         n_rows: int,
         batch: int,
         width: int,
-    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         """(dst, slots, read) of the spec window: the padding scatter of ragged
         windows (None when every row is a full window), the per-token state
-        write slots and the read slot of each row."""
+        write slots and the read slot of each row (the snapshot verify's; None
+        under the replay contract)."""
         spec_indices = attn_metadata.spec_state_indices_tensor
         num_accepted = attn_metadata.num_accepted_tokens
         query_start_loc = attn_metadata.spec_query_start_loc
@@ -1437,35 +1583,49 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             # A proposer may draft fewer than num_spec tokens, leaving the
             # windows ragged, while the MTP kernel wants a rectangular
             # [batch, width] block.
-            dst = None
+            dst = slots = read = None
             if n_rows != batch * width:
                 dst = _spec_window_rows(query_start_loc, n_rows, batch, width)
-
-            # Resume from the snapshot taken after the last accepted token; that
-            # is what makes a rejected draft roll back rather than corrupt the
-            # state. vLLM marks unallocated slots with NULL_BLOCK_ID (0); the
-            # kernel skips on -1, so without this it writes state into slot 0,
-            # which belongs to another request.
-            slots = (
-                spec_indices[:batch]
-                .to(torch.int32)
-                .masked_fill(spec_indices[:batch] == NULL_BLOCK_ID, -1)
-            )
-            # Gather before masking: num_accepted counts the *previous* window,
-            # which may be longer than this one, and a masked slot would read as
-            # -1 and silently restart the recurrence from a zero state.
-            read = slots.gather(1, (num_accepted[:batch].long() - 1).unsqueeze(1))
-            if dst is not None:
-                # Padded steps must neither snapshot nor write the end state; -1
-                # also lands in slots[:, -1] for short rows, skipping that write.
-                padded = torch.ones(batch * width, dtype=torch.bool, device=dst.device)
-                # index_fill_ takes the value as a kernel argument; assigning
-                # through padded[dst] copies it from host memory and syncs.
-                padded.index_fill_(0, dst, False)
-                slots = slots.masked_fill(padded.view(batch, width), -1)
+            if self.gdp_replay is None:
+                slots, read = self._snapshot_slots(attn_metadata, batch, width, dst)
             spec_slots = (cache_key, (dst, slots, read))
             attn_metadata._gdp_spec_slots = spec_slots  # type: ignore[attr-defined]
         return dst, slots, read
+
+    @staticmethod
+    def _snapshot_slots(
+        attn_metadata: GDNAttentionMetadata,
+        batch: int,
+        width: int,
+        dst: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """(slots, read) of the snapshot verify: the per-token state write
+        slots and each row's read slot."""
+        spec_indices = attn_metadata.spec_state_indices_tensor
+        num_accepted = attn_metadata.num_accepted_tokens
+        # Resume from the snapshot taken after the last accepted token; that
+        # is what makes a rejected draft roll back rather than corrupt the
+        # state. vLLM marks unallocated slots with NULL_BLOCK_ID (0); the
+        # kernel skips on -1, so without this it writes state into slot 0,
+        # which belongs to another request.
+        slots = (
+            spec_indices[:batch]
+            .to(torch.int32)
+            .masked_fill(spec_indices[:batch] == NULL_BLOCK_ID, -1)
+        )
+        # Gather before masking: num_accepted counts the *previous* window,
+        # which may be longer than this one, and a masked slot would read as
+        # -1 and silently restart the recurrence from a zero state.
+        read = slots.gather(1, (num_accepted[:batch].long() - 1).unsqueeze(1))
+        if dst is not None:
+            # Padded steps must neither snapshot nor write the end state; -1
+            # also lands in slots[:, -1] for short rows, skipping that write.
+            padded = torch.ones(batch * width, dtype=torch.bool, device=dst.device)
+            # index_fill_ takes the value as a kernel argument; assigning
+            # through padded[dst] copies it from host memory and syncs.
+            padded.index_fill_(0, dst, False)
+            slots = slots.masked_fill(padded.view(batch, width), -1)
+        return slots, read
 
     def _front_fused(
         self,
@@ -2051,6 +2211,7 @@ def nemotron_shortcut_gdp(
     core_out: torch.Tensor,
     layer_name: str,
 ) -> None:
+    mixed_overlap.launch(layer_name)
     self = get_forward_context().no_compile_layers[layer_name]
     self._forward(mixed_vkq, b, a, core_out)
 
